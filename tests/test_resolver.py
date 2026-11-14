@@ -537,5 +537,148 @@ class TestSearch(unittest.TestCase):
         self.assertIn("q=the%20pitt", scraper.get_calls[0][0])
 
 
+HOMEPAGE_PAYLOAD = {
+    "above": [
+        {
+            "type": "featured",
+            "title": "Featured",
+            "data": [
+                {
+                    "contentType": "movie",
+                    "content": {
+                        "title": "Avengers: Endgame",
+                        "slug": "avengers-endgame-2019",
+                        "releaseDate": "2019-04-26",
+                        "voteAverage": "8.4",
+                    },
+                }
+            ],
+        },
+        {
+            "type": "trending",
+            "title": "Trending Now",
+            "data": [
+                {
+                    "title": "The Remarried Empress",
+                    "slug": "the-remarried-empress-2026",
+                    "contentType": "tv_series",
+                    "firstAirDate": "2026-11-03",
+                    "voteAverage": "9.00",
+                }
+            ],
+        },
+    ],
+    "below": [
+        {
+            "type": "latest_episodes",
+            "title": "Recently Added Episodes",
+            "data": [{"contentType": "episode", "voteAverage": "0.00"}],
+        },
+        {
+            "type": "network",
+            "title": "Empty Section",
+            "data": [],
+        },
+        {
+            "type": "collection",
+            "title": "Broken Item",
+            "data": [{"contentType": "movie"}],  # no slug/title → dropped
+        },
+    ],
+    "ads": [{"id": "ad"}],
+    "promoModals": [],
+}
+
+
+class TestHomepage(unittest.TestCase):
+    def test_homepage_fetches_endpoint(self):
+        scraper = FakeScraper()
+        scraper.add(
+            "GET",
+            "https://z2.idlixku.com/api/homepage",
+            make_response(payload=HOMEPAGE_PAYLOAD),
+        )
+        resolver = IdlixResolver(scraper=scraper)
+
+        payload = resolver.homepage()
+
+        self.assertEqual(payload["above"][0]["type"], "featured")
+
+    def test_sections_normalize_both_payload_shapes(self):
+        sections = IdlixResolver.homepage_sections(HOMEPAGE_PAYLOAD)
+
+        titles = [section["title"] for section in sections]
+        self.assertEqual(titles, ["Featured", "Trending Now"])
+
+        featured = sections[0]["items"][0]
+        self.assertEqual(featured["title"], "Avengers: Endgame")
+        self.assertEqual(featured["slug"], "avengers-endgame-2019")
+        self.assertEqual(featured["releaseDate"], "2019-04-26")
+        # contentType lives on the featured wrapper, not inside content.
+        self.assertEqual(featured["contentType"], "movie")
+
+        trending = sections[1]["items"][0]
+        self.assertEqual(trending["title"], "The Remarried Empress")
+        self.assertEqual(trending["contentType"], "tv_series")
+
+    def test_sections_skip_empty_and_episode_sections(self):
+        sections = IdlixResolver.homepage_sections(HOMEPAGE_PAYLOAD)
+
+        titles = [section["title"] for section in sections]
+        self.assertNotIn("Recently Added Episodes", titles)
+        self.assertNotIn("Empty Section", titles)
+        self.assertNotIn("Broken Item", titles)
+
+    def test_sections_deduplicate_slugs(self):
+        payload = {
+            "above": [
+                {
+                    "type": "trending",
+                    "title": "Trending",
+                    "data": [
+                        {"title": "Same", "slug": "same-2020", "contentType": "movie"},
+                        {"title": "Same", "slug": "same-2020", "contentType": "movie"},
+                    ],
+                }
+            ],
+            "below": [],
+        }
+        sections = IdlixResolver.homepage_sections(payload)
+        self.assertEqual(len(sections[0]["items"]), 1)
+
+    def test_sections_accept_items_key_fallback(self):
+        """An ``items`` key is accepted in case the API ever changes shape"""
+        payload = {
+            "above": [
+                {
+                    "type": "trending",
+                    "title": "Trending",
+                    "items": [
+                        {"title": "Flat", "slug": "flat-2020", "contentType": "movie"}
+                    ],
+                }
+            ],
+            "below": [],
+        }
+        sections = IdlixResolver.homepage_sections(payload)
+        self.assertEqual(sections[0]["items"][0]["slug"], "flat-2020")
+
+
+class TestYearHelpers(unittest.TestCase):
+    def test_year_from_slug(self):
+        from idlixdownloader2.resolver import year_from_slug
+
+        self.assertEqual(year_from_slug("berlin-2023"), 2023)
+        self.assertIsNone(year_from_slug("no-year-here"))
+        self.assertIsNone(year_from_slug(""))
+
+    def test_year_from_date(self):
+        from idlixdownloader2.resolver import year_from_date
+
+        self.assertEqual(year_from_date("2023-08-15"), 2023)
+        self.assertIsNone(year_from_date(None))
+        self.assertIsNone(year_from_date("garbage"))
+
+
 if __name__ == "__main__":
     unittest.main()

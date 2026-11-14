@@ -58,6 +58,23 @@ class ResolvedStream:
     page_url: str = ""
     season: int | None = None
     episode: int | None = None
+    # Base title without the episode suffix ("Berlin", not
+    # "Berlin S01E02 - ..."), used for the output folder name.
+    base_title: str | None = None
+    # Release year (from the API detail or the slug), used for output naming.
+    year: int | None = None
+
+
+def year_from_slug(slug: str) -> int | None:
+    """Extract a trailing ``-YYYY`` year from an IDLIX slug."""
+    match = re.search(r"-(\d{4})$", slug or "")
+    return int(match.group(1)) if match else None
+
+
+def year_from_date(value: Any) -> int | None:
+    """Extract the year from an ISO date like ``2023-08-15``."""
+    match = re.match(r"(\d{4})-", str(value or ""))
+    return int(match.group(1)) if match else None
 
 
 def _short(text: str, limit: int = 200) -> str:
@@ -168,6 +185,75 @@ class IdlixResolver:
         data = self._get_json(f"/search?q={quote(query)}", timeout)
         return data.get("results") or []
 
+    def homepage(self, timeout: int = 30) -> dict[str, Any]:
+        """Return the raw ``/api/homepage`` payload."""
+        return self._get_json("/homepage", timeout)
+
+    @staticmethod
+    def _normalize_home_item(item: dict[str, Any]) -> dict[str, Any] | None:
+        """Normalize one homepage item into the shared result shape."""
+        if not isinstance(item, dict):
+            return None
+        slug = item.get("slug")
+        title = item.get("title") or item.get("originalTitle")
+        if not slug or not title:
+            return None
+        date = item.get("releaseDate") or item.get("firstAirDate")
+        return {
+            "title": title,
+            "slug": slug,
+            "contentType": item.get("contentType"),
+            "releaseDate": date,
+            "voteAverage": item.get("voteAverage"),
+        }
+
+    @classmethod
+    def homepage_sections(cls, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Flatten ``/api/homepage`` into ``[{title, items}]`` sections.
+
+        The API lists entries under ``data``: the featured carousel wraps
+        each title as ``data[i].content`` (with ``contentType`` on the
+        wrapper), while every other section lists titles flat.  An
+        ``items`` key is accepted as a fallback shape.  Ads, promo modals,
+        empty sections, and episode entries (they need their parent series
+        for context) are dropped.
+        """
+        sections: list[dict[str, Any]] = []
+        for group_key in ("above", "below"):
+            for section in payload.get(group_key) or []:
+                if not isinstance(section, dict):
+                    continue
+                if section.get("type") == "latest_episodes":
+                    continue
+                title = (section.get("title") or "").strip()
+                if not title:
+                    continue
+                raw_entries = section.get("data") or section.get("items") or []
+                if section.get("type") == "featured":
+                    raw_items = []
+                    for entry in raw_entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        content = entry.get("content")
+                        if not isinstance(content, dict):
+                            content = entry
+                        merged = dict(content)
+                        if entry.get("contentType"):
+                            merged["contentType"] = entry["contentType"]
+                        raw_items.append(merged)
+                else:
+                    raw_items = raw_entries
+                items = []
+                seen_slugs = set()
+                for raw in raw_items:
+                    normalized = cls._normalize_home_item(raw)
+                    if normalized and normalized["slug"] not in seen_slugs:
+                        seen_slugs.add(normalized["slug"])
+                        items.append(normalized)
+                if items:
+                    sections.append({"title": title, "items": items})
+        return sections
+
     def list_seasons(
         self, page_url: str, timeout: int = 30
     ) -> tuple[str, list[dict[str, Any]]]:
@@ -210,6 +296,8 @@ class IdlixResolver:
             content_type="movie",
             content_id=content_id,
             timeout=timeout,
+            base_title=data.get("title") or slug,
+            year=year_from_date(data.get("releaseDate")) or year_from_slug(slug),
         )
 
     def _resolve_series(
@@ -256,6 +344,12 @@ class IdlixResolver:
             timeout=timeout,
             season=season,
             episode=episode,
+            base_title=title,
+            year=(
+                year_from_date(series.get("releaseDate"))
+                or year_from_date(series.get("firstAirDate"))
+                or year_from_slug(slug)
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -379,6 +473,8 @@ class IdlixResolver:
         timeout: int,
         season: int | None = None,
         episode: int | None = None,
+        base_title: str | None = None,
+        year: int | None = None,
     ) -> ResolvedStream:
         redeem = self._redeem(claim, timeout)
 
@@ -414,6 +510,8 @@ class IdlixResolver:
             page_url=page_url,
             season=season,
             episode=episode,
+            base_title=base_title,
+            year=year,
         )
 
     # ------------------------------------------------------------------
