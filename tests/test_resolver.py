@@ -190,6 +190,38 @@ class TestMovieResolution(unittest.TestCase):
             redeem_call[1]["json"], {"claim": "claim-token", "mode": "browser"}
         )
 
+    def test_relative_redeem_url_joined_to_api_base(self):
+        """The API may return a relative redeemUrl (e.g. "/watch/session/redeem")."""
+        relative_claim = {**CLAIM, "redeemUrl": "/watch/session/redeem"}
+        scraper = FakeScraper()
+        scraper.add(
+            "GET",
+            "https://z2.idlixku.com/api/movies/toy-story-5-2026",
+            make_response(
+                200,
+                {"id": MOVIE_ID, "title": "Toy Story 5", "hasVideo": True},
+            ),
+        )
+        scraper.add(
+            "GET",
+            f"https://z2.idlixku.com/api/watch/play-info/movie/{MOVIE_ID}",
+            make_response(200, relative_claim),
+        )
+        scraper.add(
+            "POST",
+            "https://z2.idlixku.com/api/watch/session/redeem",
+            make_response(200, REDEEM),
+        )
+
+        resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
+        result = resolver.resolve("https://z2.idlixku.com/movie/toy-story-5-2026")
+
+        self.assertEqual(result.config_url, REDEEM["url"])
+        redeem_url = scraper.post_calls[0][0]
+        self.assertEqual(
+            redeem_url, "https://z2.idlixku.com/api/watch/session/redeem"
+        )
+
     def test_direct_pentos_skips_claim(self):
         scraper = FakeScraper()
         scraper.add(

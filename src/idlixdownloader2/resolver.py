@@ -344,6 +344,10 @@ class IdlixResolver:
         redeem_url = claim.get("redeemUrl")
         if not redeem_url:
             raise ResolveError("Claim response has no redeemUrl")
+        # The API may return a relative path (e.g. "/watch/session/redeem");
+        # join it onto the API base the same way the claim endpoint is built.
+        if isinstance(redeem_url, str) and redeem_url.startswith("/"):
+            redeem_url = f"{self.api_base}{redeem_url}"
 
         response = self.scraper.post(
             redeem_url,
