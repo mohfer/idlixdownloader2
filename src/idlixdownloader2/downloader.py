@@ -12,12 +12,17 @@ import json
 import argparse
 import subprocess
 import cloudscraper
+from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from threading import Lock, Event
 
 from . import tui
-from .resolver import IdlixResolver, TurnstileRequired
+from .resolver import (
+    IdlixResolver,
+    TurnstileRequired,
+    year_from_slug,
+)
 
 # IDLIX currently ships English and Indonesian subtitle tracks only.
 # The URL path (/i18n/<code>/) is the most reliable source; API labels come next.
@@ -31,6 +36,44 @@ LANGUAGE_MAP = {
     'indonesian': ('ind', 'Indonesian'),
     'bahasa indonesia': ('ind', 'Indonesian'),
 }
+
+
+class DownloadCancelled(Exception):
+    """The user requested cancellation of the running download."""
+
+
+# ---------------------------------------------------------------------------
+# Saved preferences (quality / subtitle defaults between sessions)
+# ---------------------------------------------------------------------------
+def preferences_path() -> Path:
+    """Location of the cross-session preferences file."""
+    override = os.environ.get("IDLIXDOWNLOADER_CONFIG_DIR")
+    if override:
+        return Path(override) / "preferences.json"
+    return Path.home() / ".config" / "idlixdownloader2" / "preferences.json"
+
+
+def load_preferences() -> dict:
+    try:
+        with open(preferences_path(), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_preferences(**fields):
+    """Merge fields into the preferences file (best effort)."""
+    try:
+        prefs = load_preferences()
+        prefs.update(fields)
+        path = preferences_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(prefs, f, indent=2, ensure_ascii=False)
+    except (OSError, ValueError):
+        pass
+
 
 class MajorPlayDownloader:
     def __init__(self):
@@ -47,9 +90,23 @@ class MajorPlayDownloader:
         self.preferred_bandwidth = None
         self.preferred_subtitle_language = None
         self.ui = tui.ConsoleUI()
+        # Structured title metadata for output naming
+        self.title = None
+        self.year = None
+        # Cancellation support (checked inside segment downloads)
+        self.cancel_requested = Event()
+        self.cancelled = False
 
-    def _log(self, message):
-        self.ui.log(message)
+    # ------------------------------------------------------------------
+    # Structured logging
+    # ------------------------------------------------------------------
+    def _log(self, message, level='info'):
+        """Emit a structured log event to the active UI."""
+        self.ui.log_event(level, message)
+
+    def request_cancel(self):
+        """Ask the running download to stop at the next safe point."""
+        self.cancel_requested.set()
 
     @staticmethod
     def sanitize_filename(name):
@@ -58,6 +115,116 @@ class MajorPlayDownloader:
             name = name.replace(char, '-')
         return name.strip()
 
+    # ------------------------------------------------------------------
+    # Output layout
+    # ------------------------------------------------------------------
+    @staticmethod
+    def output_paths(title, year, season=None, episode=None):
+        """Compute the output layout for one download.
+
+        Movies  -> ``output/<Title> (<year>)/<Title> (<year>).mkv``
+        Series  -> ``output/<Title> (<year>)/Season <SS>/<Title> - s<S>e<E>.mkv``
+        Without a known year the parenthesised part is omitted.
+        """
+        safe = MajorPlayDownloader.sanitize_filename(title or 'video')
+        folder_name = f"{safe} ({year})" if year else safe
+        folder = f"output/{folder_name}"
+        if season is not None and episode is not None:
+            tag = f"s{season:02d}e{episode:02d}"
+            season_dir = f"{folder}/Season {season:02d}"
+            return {
+                'folder': folder,
+                'season_dir': season_dir,
+                'output': f"{season_dir}/{safe} - {tag}.mkv",
+                'segments_dir': f"{season_dir}/.segments/{tag}",
+                'state_file': f"{season_dir}/.state/{tag}.json",
+                'display': f"{safe} - {tag}",
+            }
+        output_name = f"{safe} ({year}).mkv" if year else f"{safe}.mkv"
+        return {
+            'folder': folder,
+            'season_dir': None,
+            'output': f"{folder}/{output_name}",
+            'segments_dir': f"{folder}/segments",
+            'state_file': f"{folder}/download_state.json",
+            'display': safe,
+        }
+
+    def is_episode_downloaded(self, title, year, season, episode):
+        """True when the finished MKV for this episode already exists."""
+        paths = self.output_paths(title, year, season, episode)
+        return os.path.exists(paths['output'])
+
+    def find_legacy_state(self, title, season=None, episode=None):
+        """Locate state from the pre-2026 flat layout, if any.
+
+        Returns ``(legacy_dir_name, metadata)`` or ``None``.
+        """
+        safe = self.sanitize_filename(title or '')
+        if not safe or not os.path.isdir('output'):
+            return None
+        if season is not None and episode is not None:
+            prefix = f"{safe} S{season:02d}E{episode:02d}"
+            for name in os.listdir('output'):
+                if not name.startswith(prefix):
+                    continue
+                state_file = f"output/{name}/download_state.json"
+                if os.path.exists(state_file):
+                    try:
+                        with open(state_file, 'r', encoding='utf-8') as f:
+                            return name, json.load(f)
+                    except (OSError, ValueError):
+                        return None
+            return None
+        state_file = f"output/{safe}/download_state.json"
+        if os.path.exists(state_file):
+            try:
+                with open(state_file, 'r', encoding='utf-8') as f:
+                    return safe, json.load(f)
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def cleanup_completed(self, paths):
+        """Remove resume artifacts after a successful download.
+
+        Deletes the state file and the per-episode segment directory.  The
+        shared ``.state``/``.segments`` parent folders are removed only when
+        they are empty, so other episodes in the same season keep theirs.
+        A failed or cancelled download never calls this: its state stays so
+        the download can be resumed.
+        """
+        state_file = paths.get('state_file')
+        if state_file and os.path.exists(state_file):
+            try:
+                os.remove(state_file)
+            except OSError as exc:
+                self._log(f"Failed to remove state file: {exc}", "debug")
+
+        segments_dir = paths.get('segments_dir')
+        if segments_dir and os.path.isdir(segments_dir):
+            import shutil
+
+            shutil.rmtree(segments_dir, ignore_errors=True)
+
+        parents = [
+            os.path.dirname(state_file) if state_file else None,
+            os.path.dirname(segments_dir) if segments_dir else None,
+        ]
+        for directory in parents:
+            if not directory:
+                continue
+            if os.path.basename(directory) not in ('.state', '.segments'):
+                continue
+            try:
+                os.rmdir(directory)  # only succeeds when empty
+            except OSError:
+                pass
+        self._log("Resume state and segments removed", "debug")
+
+    # ------------------------------------------------------------------
+    # HTTP
+    # ------------------------------------------------------------------
     def _http_get(self, url, timeout=30, retries=3, headers=None):
         """GET with retries for transient CDN resets and 5xx responses."""
         request_headers = {
@@ -70,6 +237,8 @@ class MajorPlayDownloader:
 
         last_error = None
         for attempt in range(retries):
+            if self.cancel_requested.is_set():
+                raise DownloadCancelled()
             try:
                 response = self.scraper.get(
                     url, timeout=timeout, headers=request_headers
@@ -81,6 +250,8 @@ class MajorPlayDownloader:
                     time.sleep(1 * (attempt + 1))
                     continue
                 return response
+            except DownloadCancelled:
+                raise
             except Exception as e:
                 last_error = e
                 if attempt < retries - 1:
@@ -102,9 +273,12 @@ class MajorPlayDownloader:
         self.subtitles.append({'url': url, 'name': name, 'language': language})
         return True
 
+    # ------------------------------------------------------------------
+    # Steps
+    # ------------------------------------------------------------------
     def get_video_info(self, url):
         """Extract video metadata from page"""
-        self._log(f"[1/6] Fetching video page...")
+        self._log("[1/6] Fetching video page...", "step")
 
         response = self._http_get(url)
         if response.status_code != 200:
@@ -118,18 +292,21 @@ class MajorPlayDownloader:
             # Fallback: use URL slug
             self.video_name = url.rstrip('/').split('/')[-1].split('?', 1)[0]
 
-        self._log(f"   Video: {self.video_name}")
+        self._log(f"Video: {self.video_name}")
         return True
 
     def get_config_playlist(self):
         """Get config (master playlist)"""
-        self._log(f"[3/6] Fetching MajorPlay config...")
+        self._log("[3/6] Fetching MajorPlay config...", "step")
 
         # For now, we need to provide the config URL
         # In a full implementation, this would be extracted from player JavaScript
         if not self.config_url:
-            self._log("\n   Config URL required. Example:")
-            self._log("   https://e2e.majorplay.net/v/z5/VIDEO_ID/config-XXXXX.json?t=JWT_TOKEN")
+            self._log("Config URL required. Example:", "warn")
+            self._log(
+                "https://e2e.majorplay.net/v/z5/VIDEO_ID/config-XXXXX.json?t=JWT_TOKEN",
+                "info",
+            )
             return False
 
         response = self._http_get(self.config_url)
@@ -195,7 +372,7 @@ class MajorPlayDownloader:
                         playlist_subs_found += 1
 
         if playlist_subs_found > 0:
-            self._log(f"   [OK] {playlist_subs_found} subtitle(s) in master playlist")
+            self._log(f"{playlist_subs_found} subtitles in master playlist", "ok")
 
         if not variants:
             raise Exception("No video variants found in config")
@@ -214,7 +391,7 @@ class MajorPlayDownloader:
                 for v in variants:
                     if v['bandwidth'] == saved_bw:
                         selected = v
-                        self._log(f"\n   Using saved quality: {variant_label(selected)}")
+                        self._log(f"Using saved quality: {variant_label(selected)}", "ok")
                         break
             # Legacy state without bandwidth: only safe if resolution is unique & real
             if selected is None:
@@ -223,9 +400,9 @@ class MajorPlayDownloader:
                     matches = [v for v in variants if v['resolution'] == saved_res]
                     if len(matches) == 1:
                         selected = matches[0]
-                        self._log(f"\n   Using saved quality: {variant_label(selected)}")
+                        self._log(f"Using saved quality: {variant_label(selected)}", "ok")
             if selected is None:
-                self._log(f"\n   [!] Saved quality not available, prompting for selection")
+                self._log("Saved quality not available, choose manually", "warn")
 
         # Batch downloads reuse the first episode's quality when possible.
         if (
@@ -235,33 +412,42 @@ class MajorPlayDownloader:
             for v in variants:
                 if v['bandwidth'] == self.preferred_bandwidth:
                     selected = v
-                    self._log(f"\n   Using previous quality: {variant_label(selected)}")
+                    self._log(f"Using previous quality: {variant_label(selected)}", "ok")
                     break
             if selected is None:
                 selected = variants[
                     variants.index(max(variants, key=lambda x: x['bandwidth']))
                 ]
                 self._log(
-                    f"\n   Previous quality unavailable, "
-                    f"using {variant_label(selected)}"
+                    f"Previous quality not available, using {variant_label(selected)}",
+                    "warn",
                 )
 
         # Prompt user to select resolution if not resuming
         if selected is None:
             highest_idx = variants.index(max(variants, key=lambda x: x['bandwidth']))
+            # Cross-session preference becomes the highlighted default.
+            default_idx = highest_idx
+            stored_bw = load_preferences().get('bandwidth')
+            if isinstance(stored_bw, int):
+                for idx, v in enumerate(variants):
+                    if v['bandwidth'] == stored_bw:
+                        default_idx = idx
+                        break
             index = self.ui.select_quality(
                 [variant_label(v) for v in variants],
-                default=highest_idx,
+                default=default_idx,
             )
             if index is None:
-                self._log("   Dibatalkan.")
+                self._log("Cancelled.", "warn")
                 return False
             selected = variants[index]
-            self._log(f"   Selected: {variant_label(selected)}")
+            self._log(f"Quality selected: {variant_label(selected)}", "ok")
 
         # Store for metadata / resume (bandwidth is the match key)
         self.selected_resolution = selected['resolution']
         self.selected_bandwidth = selected['bandwidth']
+        self.selected_quality_label = variant_label(selected)
         if self.batch_mode:
             self.preferred_bandwidth = self.selected_bandwidth
 
@@ -275,7 +461,10 @@ class MajorPlayDownloader:
         return True
 
     def download_segments(self, playlist_url, output_prefix, label='Video'):
-        """Download all segments from fMP4 playlist with init segment (parallel)"""
+        """Download all segments from fMP4 playlist (parallel + 1 retry pass)."""
+        if self.cancel_requested.is_set():
+            raise DownloadCancelled()
+
         # Fetch playlist
         response = self._http_get(playlist_url)
         if response.status_code != 200:
@@ -319,12 +508,11 @@ class MajorPlayDownloader:
         if not segments:
             raise Exception("No segments found in playlist")
 
-        self._log(f"   Found {len(segments)} segments")
+        self._log(f"Found {len(segments)} segments")
 
         # Download init segment (required for fMP4)
         init_data = None
         if init_url:
-            self._log(f"   Downloading init segment...")
             init_response = self._http_get(init_url)
             if init_response.status_code == 200:
                 init_data = init_response.content
@@ -342,14 +530,15 @@ class MajorPlayDownloader:
                 return seg_file
 
             for attempt in range(retries):
+                if self.cancel_requested.is_set():
+                    raise DownloadCancelled()
                 try:
                     seg_response = self._http_get(seg_url, timeout=30, retries=1)
                     if seg_response.status_code != 200:
                         # Debug logging for 401 errors
                         if seg_response.status_code == 401:
-                            self._log(f"\n   [DEBUG] Segment {i} got 401 Unauthorized")
-                            self._log(f"   [DEBUG] URL: {seg_url[:100]}{'...' if len(seg_url) > 100 else ''}")
-                            self._log(f"   [DEBUG] Has query params: {'?' in seg_url}")
+                            self._log(f"Segment {i} got 401 Unauthorized", "debug")
+                            self._log(f"URL: {seg_url[:100]}", "debug")
                         if attempt == retries - 1:
                             raise Exception(f"Failed segment {i}: {seg_response.status_code}")
                         time.sleep(1 * (attempt + 1))
@@ -360,6 +549,8 @@ class MajorPlayDownloader:
                         f.write(seg_response.content)
                     return seg_file
 
+                except DownloadCancelled:
+                    raise
                 except Exception as e:
                     if attempt == retries - 1:
                         raise Exception(f"Segment {i} failed after {retries} retries: {e}")
@@ -367,12 +558,11 @@ class MajorPlayDownloader:
 
             raise Exception(f"Segment {i} failed")
 
-        # Download segments in parallel (reduced workers to avoid rate-limit)
         segment_files = [None] * len(segments)
         completed = 0
         progress_lock = Lock()
 
-        progress = self.ui.start_progress(label, len(segments))
+        progress = self.ui.start_progress(label, len(segments), stage=label.lower())
 
         # Manually manage executor for proper Ctrl+C handling
         executor = ThreadPoolExecutor(max_workers=5)
@@ -387,18 +577,48 @@ class MajorPlayDownloader:
                     with progress_lock:
                         completed += 1
                         progress.advance()
-                except Exception as e:
-                    self._log(f"\n   [X] Error downloading segment {i}: {e}")
+                except DownloadCancelled:
                     raise
+                except Exception as e:
+                    self._log(f"Segment {i} failed: {e}", "warn")
+                    completed += 1
+                    progress.advance()
+
+            # One extra retry pass over failed segments (existing files are
+            # skipped inside download_segment, so successes are not redone).
+            # They were already counted in the progress bar during the first
+            # pass, so no further advance() here.
+            failed = [i for i, f in enumerate(segment_files, 1) if f is None]
+            if failed:
+                self._log(f"Retrying {len(failed)} failed segments...", "warn")
+                for i in failed:
+                    if self.cancel_requested.is_set():
+                        raise DownloadCancelled()
+                    try:
+                        segment_files[i-1] = download_segment(
+                            i, segments[i-1], retries=1
+                        )
+                    except DownloadCancelled:
+                        raise
+                    except Exception as e:
+                        self._log(f"Segment {i} still failed: {e}", "warn")
+
+            still_failed = [i for i, f in enumerate(segment_files, 1) if f is None]
+            if still_failed:
+                raise Exception(
+                    f"{len(still_failed)} segments failed after retry: "
+                    f"{still_failed}"
+                )
+        except DownloadCancelled:
+            self._log("Download cancelled.", "warn")
+            self._log(f"Progress: {completed}/{len(segments)} segments done")
+            self._log("Re-run to resume the already downloaded segments.")
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
         except KeyboardInterrupt:
-            self._log(f"\n\n   [!] Download cancelled by user (Ctrl+C)")
-            self._log(
-                f"   Progress: {completed}/{len(segments)} segments completed"
-            )
-            self._log(
-                "   Continue download will skip completed segments on next run"
-            )
-            # Don't wait for workers - cancel immediately
+            self._log("Download cancelled by user (Ctrl+C)", "warn")
+            self._log(f"Progress: {completed}/{len(segments)} segments done")
+            self._log("Re-run to resume the already downloaded segments.")
             executor.shutdown(wait=False, cancel_futures=True)
             raise
         finally:
@@ -407,7 +627,7 @@ class MajorPlayDownloader:
                 executor.shutdown(wait=True)
             progress.close()
 
-        self._log(f"   [OK] {completed}/{len(segments)} {label.lower()} segments")
+        self._log(f"{completed}/{len(segments)} {label.lower()} segments done", "ok")
         return {'segments': segment_files, 'init_data': init_data}
 
     @staticmethod
@@ -442,7 +662,7 @@ class MajorPlayDownloader:
     def download_with_ffmpeg(self, output_file, subtitle_url=None, segments_dir=None,
                              subtitle_language=None, subtitle_language_name=None):
         """Download segments then binary concat fMP4 fragments"""
-        self._log(f"[5/6] Downloading video...")
+        self._log("[5/6] Downloading video...", "step")
 
         if not self.video_playlist_url:
             raise Exception("No video playlist URL")
@@ -456,7 +676,6 @@ class MajorPlayDownloader:
 
         try:
             # Download video segments
-            self._log(f"   Downloading video segments...")
             video_data = self.download_segments(
                 self.video_playlist_url, f"{segments_prefix}_video", label="Video"
             )
@@ -467,17 +686,16 @@ class MajorPlayDownloader:
             audio_segments = None
             audio_init = None
             if self.audio_playlist_url:
-                self._log(f"   Downloading audio segments...")
                 audio_data = self.download_segments(
                     self.audio_playlist_url, f"{segments_prefix}_audio", label="Audio"
                 )
                 audio_segments = audio_data['segments']
                 audio_init = audio_data['init_data']
 
-            # Download subtitle (keep in movie directory, not segments)
+            # Download subtitle (keep next to the output file, not in segments)
             subtitle_file = None
             if subtitle_url:
-                self._log(f"   Downloading subtitle...")
+                self._log("Downloading subtitle...", "info")
                 # Strip extension from output_file to avoid .mkv.vtt
                 subtitle_file = f"{os.path.splitext(output_file)[0]}.vtt"
                 sub_response = self._http_get(subtitle_url)
@@ -486,7 +704,7 @@ class MajorPlayDownloader:
                         f.write(sub_response.content)
 
             # Binary concat: init + frag1 + frag2 + ... = complete.mp4
-            self._log(f"   Concatenating fMP4 fragments...")
+            self._log("Concatenating fMP4 fragments...", "info")
             video_complete = f"{segments_prefix}_video_complete.mp4"
             with open(video_complete, 'wb') as out:
                 if video_init:
@@ -507,7 +725,7 @@ class MajorPlayDownloader:
                             out.write(seg.read())
 
             # Mux video + audio + subtitle with FFmpeg
-            self._log(f"   Muxing with FFmpeg...")
+            self._log("Muxing with FFmpeg...", "info")
             cmd = self.build_mux_command(
                 video_complete,
                 output_file,
@@ -521,64 +739,84 @@ class MajorPlayDownloader:
             with self.ui.status("Muxing with FFmpeg..."):
                 result = subprocess.run(cmd, capture_output=True, text=True)
             if result.returncode != 0:
-                self._log(f"\n   FFmpeg stderr:")
-                self._log(result.stderr)
+                self._log("FFmpeg stderr:", "error")
+                self._log(result.stderr or "(empty)", "error")
                 raise Exception(f"FFmpeg failed with code {result.returncode}")
-            self._log(f"\n   [OK] Download complete: {output_file}")
+            self._log(f"Download finished: {output_file}", "ok")
 
             # Cleanup
-            self._log(f"   Cleaning up temporary files...")
             for seg in video_segments:
-                os.remove(seg)
-            os.remove(video_complete)
+                try:
+                    os.remove(seg)
+                except OSError:
+                    pass
+            try:
+                os.remove(video_complete)
+            except OSError:
+                pass
             if audio_segments:
                 for seg in audio_segments:
-                    os.remove(seg)
-                os.remove(audio_complete)
+                    try:
+                        os.remove(seg)
+                    except OSError:
+                        pass
+                try:
+                    os.remove(audio_complete)
+                except OSError:
+                    pass
             if subtitle_file:
-                os.remove(subtitle_file)
-            self._log(f"   [OK] Cleanup complete")
+                try:
+                    os.remove(subtitle_file)
+                except OSError:
+                    pass
+            # Remove now-empty working directories (per-episode segment dirs)
+            for directory in (segments_dir,):
+                if directory and os.path.isdir(directory) and not os.listdir(directory):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
+            self._log("Temporary file cleanup done", "ok")
 
             return True
 
+        except DownloadCancelled:
+            raise
         except Exception as e:
-            self._log(f"\n   [X] Error: {e}")
+            self._log(f"Error: {e}", "error")
             return False
 
-    def load_download_metadata(self, video_name):
-        """Load metadata from previous download if exists"""
-        movie_dir = f"output/{video_name}"
-        metadata_file = f"{movie_dir}/download_state.json"
-
-        if os.path.exists(metadata_file):
+    # ------------------------------------------------------------------
+    # State (resume)
+    # ------------------------------------------------------------------
+    def load_state(self, state_file):
+        """Load download state JSON from ``state_file`` if it exists."""
+        if os.path.exists(state_file):
             try:
-                with open(metadata_file, 'r', encoding='utf-8') as f:
+                with open(state_file, 'r', encoding='utf-8') as f:
                     return json.load(f)
-            except:
+            except (OSError, ValueError):
                 return None
         return None
 
-    def save_download_metadata(self, video_name, resolution, subtitle_info, bandwidth=None):
-        """Save download metadata for resume capability"""
-        movie_dir = f"output/{video_name}"
-        metadata_file = f"{movie_dir}/download_state.json"
-
-        # Create directory if it doesn't exist
-        os.makedirs(movie_dir, exist_ok=True)
+    def save_state(self, state_file, resolution, subtitle_info, bandwidth=None,
+                   label=None):
+        """Save download metadata for resume capability."""
+        os.makedirs(os.path.dirname(state_file) or '.', exist_ok=True)
 
         metadata = {
-            'video_name': video_name,
+            'label': label,
             'resolution': resolution,
             'bandwidth': bandwidth,
             'subtitle': subtitle_info,
-            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }
 
         try:
-            with open(metadata_file, 'w', encoding='utf-8') as f:
+            with open(state_file, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            self._log(f"   [DEBUG] Failed to save metadata: {e}")
+        except OSError as e:
+            self._log(f"Failed to save state: {e}", "debug")
 
     @staticmethod
     def normalize_language(value):
@@ -651,33 +889,41 @@ class MajorPlayDownloader:
 
     def resolve_via_api(self, url, season=None, episode=None):
         """Resolve the stream through IDLIX's own API (no browser)."""
-        self._log(f"[2/6] Resolving playback via IDLIX API (no browser)...")
+        self._log("[2/6] Resolving playback via IDLIX API (no browser)...", "step")
 
         try:
             resolved = self.resolver.resolve(url, season=season, episode=episode)
         except TurnstileRequired:
             self._log(
-                "   [!] Playback requires Cloudflare Turnstile verification. "
-                "Browser fallback is disabled, so this title cannot be downloaded."
+                "Playback requires Cloudflare Turnstile verification. "
+                "The browser fallback is disabled, so this title cannot be downloaded.",
+                "warn",
             )
             return False
         except Exception as e:
-            self._log(f"   [!] API resolve failed: {e}")
+            self._log(f"API resolve failed: {e}", "warn")
             return False
 
         self.config_url = resolved.config_url
         self.config_expires_at = resolved.expires_at
         if resolved.title:
             self.video_name = self.sanitize_filename(resolved.title)
+        if resolved.base_title:
+            self.title = resolved.base_title
+        if resolved.year:
+            self.year = resolved.year
 
         for sub in resolved.subtitles:
             self.add_subtitle(sub.get('url'), sub.get('name'), sub.get('language'))
 
-        self._log(f"   [OK] Config URL extracted via API")
+        self._log("Config URL obtained via API", "ok")
         if resolved.subtitles:
-            self._log(f"   [OK] {len(resolved.subtitles)} subtitle(s) from API")
+            self._log(f"{len(resolved.subtitles)} subtitles from API", "ok")
         return True
 
+    # ------------------------------------------------------------------
+    # Series browsing
+    # ------------------------------------------------------------------
     @staticmethod
     def _series_labels(seasons):
         return [
@@ -686,26 +932,51 @@ class MajorPlayDownloader:
         ]
 
     @staticmethod
-    def _episode_labels(episodes):
-        labels = []
-        for e in episodes:
-            name = e.get('name') or f"Episode {e['episodeNumber']}"
-            runtime = e.get('runtime')
-            suffix = f"  ·  {runtime} min" if runtime else ""
-            labels.append(f"E{e['episodeNumber']:02d}  {name}{suffix}")
-        return labels
+    def _episode_labels(episodes, downloaded=None):
+        """Episode labels with aligned columns and a check mark marker."""
+        return tui.episode_table(episodes, downloaded)[1]
+
+    def _season_year(self, page_url):
+        """Best-effort release year for the series behind ``page_url``."""
+        try:
+            parsed = self.resolver.parse_page_url(page_url)
+        except Exception:
+            return None
+        return year_from_slug(parsed.get('slug'))
+
+    def _season_picks(self, url, season_number):
+        """All downloadable ``(season, episode)`` pairs for one whole season."""
+        try:
+            episodes = self.resolver.list_episodes(url, season_number)
+        except Exception as e:
+            self._log(f"Failed to list episodes of season {season_number}: {e}", "warn")
+            return []
+        episodes = [
+            e for e in episodes
+            if e.get('episodeNumber') is not None
+            and e.get('hasVideo') is not False
+        ]
+        episodes.sort(key=lambda e: e.get('episodeNumber') or 0)
+        if not episodes:
+            self._log(f"Season {season_number} has no episodes", "warn")
+            return []
+        return [(season_number, e['episodeNumber']) for e in episodes]
 
     def select_series_episodes(self, url, season=None, episode=None):
         """Pick one or more ``(season, episode)`` pairs.
 
-        Space toggles, ``a`` selects all, Enter confirms, and Esc/left goes
-        back: from the episode menu to the season menu, or from the season
-        menu to the URL prompt.  Returns ``None`` when the user goes back.
+        Season menu: ``Enter`` on an unselected season drills into its
+        episode list, ``Enter`` on a selected (or when any are selected,
+        on the selected highlight) confirms whole seasons, ``Space``
+        toggles whole-season selection, and ``a`` toggles select-all /
+        deselect-all.  ``Esc`` goes back; from the episode menu back to
+        the season menu.  Returns ``None`` when the user goes all the
+        way back.
         """
         try:
             title, seasons = self.resolver.list_seasons(url)
         except Exception as e:
-            self._log(f"   [!] Could not list seasons: {e}")
+            self._log(f"Failed to list seasons: {e}", "warn")
             return None
 
         seasons = [
@@ -714,77 +985,107 @@ class MajorPlayDownloader:
         ]
         seasons.sort(key=lambda s: s.get('seasonNumber') or 0)
         if not seasons:
-            self._log("   [!] No seasons found")
+            self._log("No seasons found", "warn")
             return None
 
         season_numbers = [s['seasonNumber'] for s in seasons]
         if season is not None and season not in season_numbers:
-            self._log(f"   [!] Season {season} not available")
+            self._log(f"Season {season} is not available", "warn")
             season = None
         if season is not None and episode is not None:
             return [(season, episode)]
 
+        series_year = self._season_year(url)
+        selected_indices = []
+
         while True:
             if season is None:
-                selected = self.ui.select_seasons(
+                action, payload = self.ui.select_seasons(
                     title,
                     self._series_labels(seasons),
+                    preselected=selected_indices,
                 )
-                if selected is None:
+                if action == 'back':
                     return None
-                selected_seasons = [seasons[i]['seasonNumber'] for i in selected]
-            else:
-                selected_seasons = [season]
-
-            picks = []
-            back = False
-            for current_season in selected_seasons:
-                try:
-                    episodes = self.resolver.list_episodes(url, current_season)
-                except Exception as e:
-                    self._log(f"   [!] Could not list episodes: {e}")
-                    return None
-
-                episodes = [
-                    e for e in episodes
-                    if e.get('episodeNumber') is not None
-                    and e.get('hasVideo') is not False
-                ]
-                episodes.sort(key=lambda e: e.get('episodeNumber') or 0)
-                if not episodes:
-                    self._log(f"   [!] No episodes found for season {current_season}")
-                    continue
-
-                if episode is not None:
-                    numbers = [e['episodeNumber'] for e in episodes]
-                    if episode in numbers:
-                        picks.append((current_season, episode))
-                        continue
-                    self._log(
-                        f"   [!] Episode {episode} not available in "
-                        f"season {current_season}"
+                if action == 'drill':
+                    selected_indices = list(payload.get('selected') or [])
+                    drilled = seasons[payload['index']]['seasonNumber']
+                    episode_picks = self._pick_season_episodes(
+                        url, title, drilled, series_year
                     )
-                    episode = None
+                    if episode_picks is None:
+                        # Esc in the episode menu: back to the season menu,
+                        # keeping the pending whole-season selection.
+                        continue
+                    picks = list(episode_picks)
+                    for index in selected_indices:
+                        whole = seasons[index]['seasonNumber']
+                        if whole != drilled:
+                            picks.extend(self._season_picks(url, whole))
+                    picks.sort()
+                    return picks
+                if action == 'confirm':
+                    picks = []
+                    for index in payload:
+                        picks.extend(
+                            self._season_picks(
+                                url, seasons[index]['seasonNumber']
+                            )
+                        )
+                    picks.sort()
+                    if not picks:
+                        continue
+                    return picks
+                continue
 
-                selected_eps = self.ui.select_episodes(
-                    title,
-                    self._episode_labels(episodes),
-                    current_season,
-                )
-                if selected_eps is None:
-                    back = True
-                    break
-                picks.extend(
-                    (current_season, episodes[i]['episodeNumber'])
-                    for i in selected_eps
-                )
+            # Explicit --season without --episode: straight to its episodes.
+            picks = self._pick_season_episodes(url, title, season, series_year)
+            return None if picks is None else picks
 
-            if not back:
-                return picks
+    def _pick_season_episodes(self, url, title, season_number, series_year):
+        """Episode multi-select for one season; ``None`` means go back."""
+        try:
+            episodes = self.resolver.list_episodes(url, season_number)
+        except Exception as e:
+            self._log(f"Failed to list episodes of season {season_number}: {e}", "warn")
+            return None
 
-            # Esc/left in the episode menu: go back to the season menu.
-            season = None
-            episode = None
+        episodes = [
+            e for e in episodes
+            if e.get('episodeNumber') is not None
+            and e.get('hasVideo') is not False
+        ]
+        episodes.sort(key=lambda e: e.get('episodeNumber') or 0)
+        if not episodes:
+            self._log(f"Season {season_number} has no episodes", "warn")
+            return []
+
+        downloaded = {
+            e['episodeNumber']
+            for e in episodes
+            if self.is_episode_downloaded(
+                title, series_year, season_number, e['episodeNumber']
+            )
+        }
+        header, labels = tui.episode_table(episodes, downloaded)
+        if downloaded:
+            self._log(
+                f"{len(downloaded)} episodes of season {season_number} already downloaded",
+                "info",
+            )
+
+        selected_eps = self.ui.select_episodes(
+            title,
+            labels,
+            season_number,
+            header=header,
+        )
+        if selected_eps is None:
+            return None
+        return [
+            (season_number, episodes[i]['episodeNumber'])
+            for i in selected_eps
+        ]
 
     def prepare_series_targets(self, url, season=None, episode=None):
         """Resolve a page URL into one or more concrete episode targets.
@@ -825,8 +1126,28 @@ class MajorPlayDownloader:
             result.append((target, picked_season, picked_episode))
         return result
 
+    # ------------------------------------------------------------------
+    # Download orchestration
+    # ------------------------------------------------------------------
     def download(self, url, config_url=None, auto_extract=True,
                  season=None, episode=None):
+        """Resolve the input into one or more episodes and download them."""
+        try:
+            ok = self._download_all(
+                url, config_url=config_url, auto_extract=auto_extract,
+                season=season, episode=episode,
+            )
+        except Exception as e:
+            self._log(f"Error: {e}", "error")
+            import traceback
+            self._log(traceback.format_exc(), "error")
+            ok = False
+        if ok is not None and not self.cancelled:
+            self.ui.notify_done(ok)
+        return ok
+
+    def _download_all(self, url, config_url=None, auto_extract=True,
+                      season=None, episode=None):
         """Resolve the input into one or more episodes and download them."""
         try:
             targets = None
@@ -844,8 +1165,9 @@ class MajorPlayDownloader:
             ):
                 if self.batch_mode:
                     self._log(
-                        f"\n=== Episode {index}/{len(targets)} "
-                        f"(S{target_season:02d}E{target_episode:02d}) ==="
+                        f"Episode {index}/{len(targets)} "
+                        f"(S{target_season:02d}E{target_episode:02d})",
+                        "step",
                     )
                 if not self._download_one(
                     target_url,
@@ -857,10 +1179,14 @@ class MajorPlayDownloader:
                     return False
             return True
 
+        except DownloadCancelled:
+            self.cancelled = True
+            self._log("Download cancelled.", "warn")
+            return False
         except Exception as e:
-            self._log(f"\n[X] Error: {e}")
+            self._log(f"Error: {e}", "error")
             import traceback
-            self._log(traceback.format_exc())
+            self._log(traceback.format_exc(), "error")
             return False
 
     def _download_one(self, target_url, config_url=None, auto_extract=True,
@@ -869,6 +1195,10 @@ class MajorPlayDownloader:
         self.config_url = config_url
         self.subtitles = []
         self.resume_mode = False
+        self.cancel_requested.clear()
+        self.cancelled = False
+        self.title = None
+        self.year = None
 
         try:
             # Step 1: Get video info (best effort; the API resolver can also
@@ -876,34 +1206,82 @@ class MajorPlayDownloader:
             try:
                 if not self.get_video_info(target_url):
                     return False
+            except DownloadCancelled:
+                raise
             except Exception as e:
-                self._log(f"   [!] Could not read page metadata: {e}")
+                self._log(f"Failed to read page metadata: {e}", "warn")
                 if not auto_extract and not self.config_url:
                     return False
                 self.video_name = self.sanitize_filename(
                     target_url.rstrip('/').split('/')[-1].split('?', 1)[0]
                 )
+            self.title = self.video_name
 
             # Step 2: Resolve playback through the HTTP API.
             if not self.config_url and auto_extract:
                 self.resolve_via_api(target_url, season=season, episode=episode)
                 if not self.config_url:
-                    self._log(f"\n   [X] HTTP resolver failed")
+                    self._log("HTTP resolver failed", "error")
                     return False
             elif not self.config_url:
-                self._log(f"[2/6] Config URL required (or use auto_extract mode)")
+                self._log("[2/6] Config URL required (or auto_extract mode)", "step")
                 return False
             # Manual mode: config_url already set — skip resolution
+            if self.title is None:
+                self.title = self.video_name
+
+            # Year fallback from the page slug when the API had none.
+            if self.year is None:
+                try:
+                    parsed = self.resolver.parse_page_url(target_url)
+                    self.year = year_from_slug(parsed.get('slug'))
+                except Exception:
+                    self.year = None
+
+            if season is not None and episode is not None:
+                target_label = f"{self.title} S{season:02d}E{episode:02d}"
+            else:
+                target_label = self.title
+            year_display = f" ({self.year})" if self.year else ""
+            self.ui.set_info(
+                title=self.title,
+                year=self.year,
+                target=target_label,
+            )
+            self._log(f"Title: {self.title}{year_display}")
+
+            # Output layout (needs title + year, both known by now)
+            paths = self.output_paths(self.title, self.year, season, episode)
+            self._log(f"Output: {paths['output']}")
 
             # Check for existing download to offer resume
             self.resume_mode = False
-            metadata = self.load_download_metadata(self.video_name)
+            metadata = self.load_state(paths['state_file'])
+            legacy = None
+            if metadata is None:
+                legacy = self.find_legacy_state(self.title, season, episode)
+                if legacy:
+                    legacy_dir, metadata = legacy
+                    self._log(
+                        "Previous download (old layout) found — "
+                        "quality & subtitle settings can be reused.",
+                        "warn",
+                    )
             if metadata:
-                movie_dir = f"output/{self.video_name}"
-                segments_dir = f"{movie_dir}/segments"
+                segments_dir = (
+                    f"output/{legacy_dir}/segments"
+                    if legacy
+                    else paths['segments_dir']
+                )
                 if os.path.exists(segments_dir):
-                    segment_count = len([f for f in os.listdir(segments_dir) if f.endswith('.m4s')])
-                    self._log(f"\n[!] Previous download found:")
+                    segment_count = len(
+                        [f for f in os.listdir(segments_dir)
+                         if f.endswith('.m4s')]
+                    )
+                else:
+                    segment_count = 0
+                if segment_count or metadata:
+                    self._log("Previous download found:", "warn")
                     res = metadata.get('resolution', 'unknown')
                     bw = metadata.get('bandwidth')
                     if res and res != 'unknown' and bw:
@@ -912,44 +1290,62 @@ class MajorPlayDownloader:
                         quality_display = f"{bw // 1000} kbps"
                     else:
                         quality_display = res or 'unknown'
-                    self._log(f"   Quality: {quality_display}")
+                    self._log(f"Quality: {quality_display}")
                     # Old state without bandwidth can't safely resume multi-unknown masters
                     if bw is None and (not res or res == 'unknown'):
-                        self._log(f"   [!] Incomplete quality info (pre-bandwidth state) — choose Fresh (n)")
+                        self._log(
+                            "Quality info incomplete — choose Start fresh",
+                            "warn",
+                        )
                     sub_info = metadata.get('subtitle')
-                    self._log(f"   Subtitle: {self.format_subtitle_label(sub_info)}")
-                    self._log(f"   Segments: {segment_count} files")
+                    self._log(f"Subtitle: {self.format_subtitle_label(sub_info)}")
+                    self._log(f"Segments: {segment_count} files")
 
                     resume = self.ui.confirm_resume(
                         f"{quality_display}  ·  "
                         f"Subtitle: {self.format_subtitle_label(sub_info)}  ·  "
-                        f"{segment_count} segmen"
+                        f"{segment_count} segments"
                     )
                     if resume is None:
-                        self._log("   Dibatalkan.")
+                        self._log("Cancelled.", "warn")
                         return False
-                    choice = 'continue' if resume else 'fresh'
 
-                    if choice == 'continue':
+                    if resume:
                         self.resume_mode = True
                         self.saved_resolution = metadata.get('resolution')
                         self.saved_bandwidth = metadata.get('bandwidth')
                         self.saved_subtitle = metadata.get('subtitle')
-                        self._log(f"   [OK] Resuming with saved settings")
-                    elif choice == 'fresh':
-                        # Delete old segments and metadata for fresh start
+                        self._log("Continuing with saved settings", "ok")
+                        if legacy:
+                            self._log(
+                                "New layout in use; old segments are not moved.",
+                                "info",
+                            )
+                    else:
                         import shutil
-                        if os.path.exists(segments_dir):
-                            shutil.rmtree(segments_dir)
-                            self._log(f"   [OK] Deleted {segment_count} old segments")
-
-                        metadata_file = f"{movie_dir}/download_state.json"
-                        if os.path.exists(metadata_file):
-                            os.remove(metadata_file)
+                        if legacy:
+                            legacy_segments = f"output/{legacy_dir}/segments"
+                            legacy_state = f"output/{legacy_dir}/download_state.json"
+                            if os.path.exists(legacy_segments):
+                                shutil.rmtree(legacy_segments)
+                                self._log(
+                                    f"Deleted {segment_count} old segments", "ok"
+                                )
+                            if os.path.exists(legacy_state):
+                                os.remove(legacy_state)
+                        else:
+                            if os.path.exists(paths['segments_dir']):
+                                shutil.rmtree(paths['segments_dir'])
+                                self._log(
+                                    f"Deleted {segment_count} old segments", "ok"
+                                )
+                            if os.path.exists(paths['state_file']):
+                                os.remove(paths['state_file'])
 
             # Step 3/4: Get config playlist
             if not self.get_config_playlist():
                 return False
+            self.ui.set_info(quality=getattr(self, 'selected_quality_label', None))
 
             # Step 4/5: Check subtitles
             subtitle_url = None
@@ -965,14 +1361,21 @@ class MajorPlayDownloader:
                             sub_base_url = sub_info['url'].split('?')[0]
                             if sub_base_url == saved_base_url:
                                 subtitle_url = sub_info['url']  # fresh URL with new JWT
-                                self._log(f"[4/6] Using saved subtitle: {self.format_subtitle_label(sub_info)}")
+                                self._log(
+                                    f"Using saved subtitle: "
+                                    f"{self.format_subtitle_label(sub_info)}",
+                                    "ok",
+                                )
                                 subtitle_handled_by_resume = True
                                 break
                         if not subtitle_handled_by_resume:
-                            self._log(f"[4/6] Saved subtitle not available, prompting for selection")
+                            self._log(
+                                "Saved subtitle not available, choose manually",
+                                "warn",
+                            )
                     else:
                         # saved_subtitle is None - user previously chose no subtitle
-                        self._log(f"[4/6] Skipping subtitle (previous choice: none)")
+                        self._log("Skipping subtitle (previous choice: none)")
                         subtitle_handled_by_resume = True
 
                 # Batch downloads reuse the first episode's subtitle choice.
@@ -982,14 +1385,15 @@ class MajorPlayDownloader:
                     and self.preferred_subtitle_language is not None
                 ):
                     if self.preferred_subtitle_language == '':
-                        self._log("[4/6] Skipping subtitle (previous choice)")
+                        self._log("Skipping subtitle (previous choice)")
                         subtitle_handled_by_resume = True
                     elif self.preferred_subtitle_language == '__first__':
                         sub_info = self.subtitles[0]
                         subtitle_url = sub_info['url']
                         self._log(
-                            f"[4/6] Using previous subtitle: "
-                            f"{self.format_subtitle_label(sub_info)}"
+                            f"Using previous subtitle: "
+                            f"{self.format_subtitle_label(sub_info)}",
+                            "ok",
                         )
                         subtitle_handled_by_resume = True
                     else:
@@ -998,47 +1402,60 @@ class MajorPlayDownloader:
                             if code == self.preferred_subtitle_language:
                                 subtitle_url = sub_info['url']
                                 self._log(
-                                    f"[4/6] Using previous subtitle: "
-                                    f"{self.format_subtitle_label(sub_info)}"
+                                    f"Using previous subtitle: "
+                                    f"{self.format_subtitle_label(sub_info)}",
+                                    "ok",
                                 )
                                 subtitle_handled_by_resume = True
                                 break
                         if not subtitle_handled_by_resume:
-                            self._log("[4/6] Previous subtitle not available; skipping")
+                            self._log("Previous subtitle not available; skipping")
                             subtitle_handled_by_resume = True
 
                 # Prompt for subtitle selection if not handled by resume mode
                 if not subtitle_handled_by_resume and len(self.subtitles) == 1:
                     sub_info = self.subtitles[0]
                     label = self.format_subtitle_label(sub_info)
-                    self._log(f"[4/6] Subtitle found: {label}")
+                    self._log(f"Subtitle found: {label}", "info")
                     include_subtitle = self.ui.confirm_subtitle(label)
                     if include_subtitle is None:
-                        self._log("   Dibatalkan.")
+                        self._log("Cancelled.", "warn")
                         return False
                     if include_subtitle:
                         subtitle_url = sub_info['url']
                     else:
-                        self._log("   Subtitle skipped")
+                        self._log("Subtitle skipped")
                 elif not subtitle_handled_by_resume:
-                    self._log(f"[4/6] {len(self.subtitles)} subtitles found")
+                    self._log(f"{len(self.subtitles)} subtitles found", "info")
                     labels = [
                         self.format_subtitle_label(sub_info, index=i + 1)
                         for i, sub_info in enumerate(self.subtitles)
                     ]
-                    labels.append("Lewati subtitle")
-                    index = self.ui.select_subtitle(labels)
+                    labels.append("Skip subtitle")
+                    # Cross-session preference becomes the default choice.
+                    stored_sub = load_preferences().get('subtitle')
+                    default_idx = 0
+                    if stored_sub == '':
+                        default_idx = len(self.subtitles)  # "Skip subtitle"
+                    elif isinstance(stored_sub, str):
+                        for idx, sub_info in enumerate(self.subtitles):
+                            code, _ = self.resolve_subtitle_language(sub_info)
+                            if code == stored_sub:
+                                default_idx = idx
+                                break
+                    index = self.ui.select_subtitle(labels, default=default_idx)
                     if index is None:
-                        self._log("   Dibatalkan.")
+                        self._log("Cancelled.", "warn")
                         return False
                     if index == len(self.subtitles):
-                        self._log("   Subtitle skipped")
+                        self._log("Subtitle skipped")
                     else:
                         sub_info = self.subtitles[index]
                         subtitle_url = sub_info['url']
                         self._log(
-                            "   Selected: "
-                            f"{self.format_subtitle_label(sub_info, index=index + 1)}"
+                            "Subtitle selected: "
+                            f"{self.format_subtitle_label(sub_info, index=index + 1)}",
+                            "ok",
                         )
 
             # Resolve the selected subtitle's real language once, for both the
@@ -1061,6 +1478,18 @@ class MajorPlayDownloader:
                 else:
                     self.preferred_subtitle_language = ''
 
+            subtitle_display = (
+                subtitle_language_name
+                or (self.format_subtitle_label(subtitle_url) if subtitle_url else None)
+            )
+            self.ui.set_info(
+                subtitle=(
+                    subtitle_display
+                    if subtitle_url
+                    else "No subtitle"
+                )
+            )
+
             # Save metadata for resume capability (only in normal mode, not resume mode)
             if not hasattr(self, 'resume_mode') or not self.resume_mode:
                 # Find subtitle info if subtitle was selected
@@ -1074,34 +1503,48 @@ class MajorPlayDownloader:
                             if subtitle_language_name:
                                 subtitle_info['language_name'] = subtitle_language_name
                             break
-                self.save_download_metadata(
-                    self.video_name,
+                self.save_state(
+                    paths['state_file'],
                     self.selected_resolution,
                     subtitle_info,
                     getattr(self, 'selected_bandwidth', None),
+                    label=paths['display'],
                 )
 
             # Step 5/6: Download
-            movie_dir = f"output/{self.video_name}"
-            segments_dir = f"{movie_dir}/segments"
-            os.makedirs(segments_dir, exist_ok=True)
-            output = f"{movie_dir}/{self.video_name}.mkv"
+            os.makedirs(paths['segments_dir'], exist_ok=True)
+            output = paths['output']
+            os.makedirs(os.path.dirname(output), exist_ok=True)
             if not self.download_with_ffmpeg(
                 output,
                 subtitle_url,
-                segments_dir,
+                paths['segments_dir'],
                 subtitle_language=subtitle_language_code,
                 subtitle_language_name=subtitle_language_name,
             ):
                 return False
 
-            self._log(f"\n[6/6] Done!")
+            # Successful download: the .state/.segments resume artifacts are
+            # no longer needed (a failed run keeps them for resuming).
+            self.cleanup_completed(paths)
+
+            # Persist cross-session preferences after a successful download.
+            save_preferences(
+                bandwidth=getattr(self, 'selected_bandwidth', None),
+                subtitle=subtitle_language_code or '',
+            )
+
+            self._log("Download finished!", "step")
             return True
 
+        except DownloadCancelled:
+            self.cancelled = True
+            self._log("Download cancelled — re-run to resume.", "warn")
+            return False
         except Exception as e:
-            self._log(f"\n[X] Error: {e}")
+            self._log(f"Error: {e}", "error")
             import traceback
-            self._log(traceback.format_exc())
+            self._log(traceback.format_exc(), "error")
             return False
 
 def main(argv=None):
@@ -1138,12 +1581,15 @@ def main(argv=None):
         parser.error("video_url is required when not running interactively")
 
     if tui.is_interactive():
-        return tui.run_app(
-            args.video_url,
-            config_url=args.config_url,
-            season=args.season,
-            episode=args.episode,
-        )
+        try:
+            return tui.run_app(
+                args.video_url,
+                config_url=args.config_url,
+                season=args.season,
+                episode=args.episode,
+            )
+        except KeyboardInterrupt:
+            return 0
 
     print("=" * 60)
     print("   idlixdownloader2")
