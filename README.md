@@ -1,5 +1,21 @@
 # idlixdownloader2
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.png">
+  <img alt="idlixdownloader2" src="docs/logo-dark.png" width="560">
+</picture>
+
+*Browse, pick, and download IDLIX titles from the terminal — no browser.*
+
+[![Python](https://img.shields.io/badge/Python-3.13%2B-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![uv](https://img.shields.io/badge/uv-package%20manager-de5fe9?style=flat-square)](https://docs.astral.sh/uv/)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-required-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-fcc624?style=flat-square&logo=linux&logoColor=black)](#requirements)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+
+[Features](#features) • [Requirements](#requirements) • [Installation](#installation) • [Usage](#usage) • [How it works](#how-it-works) • [Troubleshooting](#troubleshooting)
+
 A fast, browser-free downloader for [IDLIX](https://z3.idlixku.com). Browse the homepage or search, pick seasons and episodes with the keyboard, choose quality and subtitles, and get a ready-to-play MKV.
 
 No URL hunting, no page rendering, and no browser process.
@@ -190,6 +206,7 @@ idlixdownloader2/
 │   ├── __main__.py        # CLI entry point
 │   ├── downloader.py      # pipeline, logging, state, resume, FFmpeg mux
 │   ├── resolver.py        # homepage, search, HTTP API resolver
+│   ├── turnstile.py       # no-browser Turnstile solver (cfsolve-python)
 │   └── tui.py             # Textual app/screens, modals, console fallback
 ├── tests/
 │   ├── test_downloader.py
