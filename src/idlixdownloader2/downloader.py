@@ -11,14 +11,16 @@ import time
 import json
 import argparse
 import subprocess
-import cloudscraper
+import requests
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Event
 
 from . import tui
+from . import turnstile
 from .resolver import (
+    BROWSER_USER_AGENT,
     IDLIX_HOST,
     IdlixResolver,
     TurnstileRequired,
@@ -78,10 +80,11 @@ def save_preferences(**fields):
 
 class MajorPlayDownloader:
     def __init__(self):
-        self.scraper = cloudscraper.create_scraper(
-            browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True}
+        self.scraper = requests.Session()
+        self.scraper.headers.update({'User-Agent': BROWSER_USER_AGENT})
+        self.resolver = IdlixResolver(
+            self.scraper, solve_turnstile=self._solve_turnstile
         )
-        self.resolver = IdlixResolver(self.scraper)
         self.base_url = f"https://{IDLIX_HOST}/"
         self.video_name = None
         self.config_url = None
@@ -108,6 +111,11 @@ class MajorPlayDownloader:
     def request_cancel(self):
         """Ask the running download to stop at the next safe point."""
         self.cancel_requested.set()
+
+    def _solve_turnstile(self, verification):
+        """Solve the playback Turnstile challenge (Linux x86_64 only)."""
+        self._log("Solving playback verification...", "step")
+        return turnstile.solve(verification)
 
     @staticmethod
     def sanitize_filename(name):
@@ -896,8 +904,8 @@ class MajorPlayDownloader:
             resolved = self.resolver.resolve(url, season=season, episode=episode)
         except TurnstileRequired:
             self._log(
-                "Playback requires Cloudflare Turnstile verification. "
-                "The browser fallback is disabled, so this title cannot be downloaded.",
+                "Playback requires Cloudflare Turnstile verification, and the "
+                "solver is unavailable (cfsolve-python requires Linux x86_64).",
                 "warn",
             )
             return False

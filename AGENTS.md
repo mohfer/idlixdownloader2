@@ -24,7 +24,7 @@ uv run python -m unittest discover -s tests -p "test_resolver.py"  # One module
 uv run python -m unittest tests.test_downloader.TestLanguageParsing.test_parse_language_english  # Single test
 ```
 
-No linter/formatter is configured. Dependencies: `cloudscraper`, `inquirerpy`, `textual`, `rich`. Python ≥ 3.13. FFmpeg must be on PATH (`ffmpeg -version`). No browser dependency.
+No linter/formatter is configured. Dependencies: `requests`, `cfsolve-python` (Linux x86_64 only, for Turnstile), `inquirerpy`, `textual`, `rich`. Python ≥ 3.13. FFmpeg must be on PATH (`ffmpeg -version`). No browser dependency.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ No linter/formatter is configured. Dependencies: `cloudscraper`, `inquirerpy`, `
 2. **Search** — Textual search screen with 350ms debounce calls `/api/search?q=...`; returns a page URL. Esc returns to home.
 3. **Series selection** — `prepare_series_targets` lists seasons via `/api/series/<slug>` and episodes via `/api/series/<slug>/season/<n>`. Season menu: Enter on an unselected season drills into its episode list; Space selects the whole season; Enter on a selected season confirms it (all its episodes); `a` toggles select-all/deselect-all; pending whole-season selections survive drill navigation and merge into the final picks. Episode labels prefix `✔` for already-downloaded episodes. Esc goes back.
 4. **Metadata** (`get_video_info`) — scrape page for title (slug fallback). Title/year come from the API resolver (`base_title`, `year` in `ResolvedStream`) or the slug `-YYYY` tail.
-5. **Config discovery** — `IdlixResolver.resolve` over HTTP only. `TurnstileRequired` is fatal. Manual config URL skips this.
+5. **Config discovery** — `IdlixResolver.resolve` over HTTP only. A Turnstile `verification` challenge is solved by `turnstile.solve` (injected as `solve_turnstile`); `TurnstileRequired` is fatal only when no solver is available. Manual config URL skips this.
 6. **Resume check** — if the episode/movie state file + segments dir exist, prompt continue vs fresh. Legacy flat-layout state is still found (`find_legacy_state`) and reused for quality/subtitle prefs.
 7. **Playlist** (`get_config_playlist`) — fetch disguised M3U8 master; pick quality by bandwidth (or reuse saved/preferred); collect audio + subtitles. Highest = max bandwidth, not list index 1. A saved cross-session bandwidth becomes the highlighted default.
 8. **Subtitle choice** — interactive, or restored from state by base URL (JWT query stripped). A saved cross-session language becomes the default choice. Labels via `format_subtitle_label` (playlist NAME/LANGUAGE, `/i18n/<code>/`, or generic `Subtitle`).
@@ -51,7 +51,7 @@ No linter/formatter is configured. Dependencies: `cloudscraper`, `inquirerpy`, `
 3. `_wait_for_unlock` sleeps until `unlockAt` (max 16s per sleep; never bypasses the gate).
 4. `POST /api/watch/session/claim` with `{"gateToken": ...}` → `kind: "pentos"` claim, or `kind: "pending"` + `remainingMs` (retry after waiting).
 5. `POST <redeemUrl>` with `{"claim": ..., "mode": "browser"}` → master playlist + subtitle tracks.
-6. `TurnstileRequired` is raised when `play-info`/claim returns `verification`; `ContentNotFound` on 404s.
+6. `play-info`/claim may return `verification`; the injected solver produces a token sent as `verificationToken`, and `TurnstileRequired` is raised only if no solver is wired or it returns no token. `ContentNotFound` on 404s.
 7. `GET /api/homepage` → sections payload for the home screen; `homepage_sections` flattens it (entries live under `data`: featured wraps titles as `data[i].content` with `contentType` on the wrapper, other sections list titles flat; `items` accepted as fallback shape). Ads, promo modals, `latest_episodes`, and empty sections are dropped.
 
 The master token must be appended to variant and segment URLs; subtitle URLs work without it. The redeem host must be `*.majorplay.net/api/play`.
@@ -76,7 +76,7 @@ Standard HLS, disguised:
 
 ### Design choices worth preserving
 
-- **HTTP only**: cloudscraper resolves the API chain in ~17s without rendering. No browser path exists.
+- **HTTP only**: plain `requests` with a Chrome User-Agent resolves the API chain without rendering — the IDLIX edge only needs the UA, not TLS impersonation. No browser path exists. Turnstile tokens come from `cfsolve-python` (native Rust, no browser), solved during the 15s gate wait.
 - **Binary concat, not FFmpeg concat demuxer**: `init + frags` is already valid fMP4; faster path.
 - **Retry wrapper (`_http_get`)**: playlist/init/subtitle/config fetches retry 3× on connection resets and 5xx; segment downloads retry 3× on top of that, plus one extra retry pass over failed segments before a failure summary.
 - **Structured logs**: the downloader emits `(level, message)` events via `_log(level)` (`step|info|ok|warn|error|debug`) — never raw console text. TUI renders colored badges (`format_log_event`), console renders `[OK]`/`[!]`/`[X]` markers (`format_console_event`). `[DEBUG]` lines are buffered but hidden until the `d` toggle. All user-facing text (UI labels, headers, prompts, log messages) is in English.
@@ -101,7 +101,7 @@ Standard HLS, disguised:
 
 ### Debug
 
-- **HTTP resolution fails**: check whether the API returned `verification` (Turnstile, unsupported) or a 404 (bad slug/season/episode).
+- **HTTP resolution fails**: check whether the API returned `verification` (Turnstile — solver missing, non-Linux-x86_64, or solve failed) or a 404 (bad slug/season/episode).
 - **Claim stuck `pending`**: server gate not yet open; the resolver waits automatically. Persistent pending suggests clock skew — retry.
 - **HTTP 403 on segments**: JWT expired → re-resolve; do not reuse stale config URLs for long runs.
 - **Many segment failures**: 3 retries/segment + one retry pass already; wait and re-run if CDN is flaky.

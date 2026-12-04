@@ -156,8 +156,8 @@ IDLIX's player resolves a stream in four HTTP calls:
 > [!NOTE]
 > The ~15 second gate is enforced by the server. Claiming earlier returns `kind: "pending"` with `remainingMs`; the resolver waits and retries automatically.
 
-> [!WARNING]
-> This tool does not solve Cloudflare Turnstile. If the API asks for verification, that title cannot be downloaded and the run stops.
+> [!NOTE]
+> When `play-info` returns a Turnstile `verification` object, the token is solved locally with [`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python) (no browser) while the gate counts down, then sent as `verificationToken` to the claim call. `cfsolve-python` only publishes Linux x86_64 wheels; on other platforms the install still succeeds and titles that require verification stop with a `TurnstileRequired` error.
 
 ### Download and mux
 
@@ -212,7 +212,7 @@ idlixdownloader2/
 **Resolution fails**
 
 - Transient API/CDN failures are retried automatically; run again first.
-- A `TurnstileRequired` error means the API wants browser verification, which this tool intentionally does not handle.
+- A `TurnstileRequired` error means the API wants verification and `cfsolve-python` is missing or failed. It is installed automatically on Linux x86_64 only.
 - Check that the title still exists on IDLIX.
 
 **Claim stays `pending`**

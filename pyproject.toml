@@ -5,8 +5,9 @@ description = "IDLIX downloader with a home/search TUI, browser-free resolution,
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "cloudscraper>=1.2.71",
+    "cfsolve-python>=0.1.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "inquirerpy>=0.3.4",
+    "requests>=2.32",
     "rich>=15.0.0",
     "textual>=8.2.8",
 ]

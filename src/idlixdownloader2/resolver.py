@@ -9,9 +9,9 @@ The IDLIX web player resolves a stream in four HTTP calls:
 4. ``POST {redeemUrl}`` with ``{"claim": ..., "mode": "browser"}``
 
 Step 2 returns a short "gate" that unlocks after ~15 seconds (the pre-roll
-ad).  The normal guest flow does not require a browser or a Turnstile token.
-If the API ever asks for Turnstile verification, :class:`TurnstileRequired`
-is raised; the downloader is browser-free and cannot continue in that case.
+ad).  The gate may also carry a Turnstile ``verification`` object; when it
+does, an injected solver (see ``turnstile.py``) supplies the token for step 3.
+Without a solver, :class:`TurnstileRequired` is raised.
 """
 
 from __future__ import annotations
@@ -35,6 +35,12 @@ if "://" in IDLIX_HOST:
 API_BASE = f"https://{IDLIX_HOST}/api"
 ORIGIN = f"https://{IDLIX_HOST}"
 
+# The IDLIX edge accepts plain HTTP when a browser User-Agent is sent.
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 _MOVIE_RE = r"/(?:watch/)?movies?/([^/?#]+)"
 _SERIES_RE = r"/(?:watch/)?series/([^/?#]+)(?:/season/(\d+)/episode/(\d+))?"
 
@@ -44,7 +50,7 @@ class ResolveError(Exception):
 
 
 class TurnstileRequired(ResolveError):
-    """The API asked for a Cloudflare Turnstile token (unsupported)."""
+    """The API asked for a Cloudflare Turnstile token we could not solve."""
 
 
 class ContentNotFound(ResolveError):
@@ -106,14 +112,20 @@ class IdlixResolver:
         scraper: Any = None,
         api_base: str = API_BASE,
         sleep: Callable[[float], None] = time.sleep,
+        solve_turnstile: Callable[[dict[str, Any]], str | None] | None = None,
     ):
         if scraper is None:
-            import cloudscraper
+            import requests
 
-            scraper = cloudscraper.create_scraper(
-                browser={"browser": "chrome", "platform": "windows", "desktop": True}
-            )
+            # A browser User-Agent is enough for the IDLIX edge; no TLS
+            # impersonation or challenge cookies are needed.
+            scraper = requests.Session()
+            scraper.headers.update({"User-Agent": BROWSER_USER_AGENT})
         self.scraper = scraper
+        # Returns a Turnstile token for the play-info ``verification`` dict,
+        # or None when this platform cannot solve it.  Injected by the
+        # downloader so this class stays free of the native dependency.
+        self._solve_turnstile = solve_turnstile
         self.api_base = api_base.rstrip("/")
         self._sleep = sleep
         self._headers = {
@@ -375,29 +387,50 @@ class IdlixResolver:
         if kind == "pentos":
             return play
         if kind == "gate":
-            self._reject_turnstile(play)
             return self._claim_until_pentos(play, timeout)
 
         raise ResolveError(f"Unexpected play-info response: {kind!r}")
 
-    @staticmethod
-    def _reject_turnstile(payload: dict[str, Any]) -> None:
-        if payload.get("verification"):
+    def _get_verification_token(self, payload: dict[str, Any]) -> str | None:
+        """Solve the Turnstile challenge in ``payload`` when one is required."""
+        verification = payload.get("verification")
+        if not verification:
+            return None
+        if self._solve_turnstile is None:
             raise TurnstileRequired(
-                "Playback verification (Cloudflare Turnstile) required"
+                "Playback verification (Cloudflare Turnstile) required, but "
+                "no solver is available on this platform"
             )
+        token = self._solve_turnstile(verification)
+        if not token:
+            raise TurnstileRequired(
+                "Playback verification (Cloudflare Turnstile) required, but "
+                "the solver returned no token"
+            )
+        return token
 
     def _claim_until_pentos(
         self, gate: dict[str, Any], timeout: int
     ) -> dict[str, Any]:
         """Wait for the ad gate, then exchange the gate token for a claim."""
         current = dict(gate)
+        token: str | None = None
+        token_at: float | None = None
         for _ in range(12):
-            self._wait_for_unlock(current)
+            # Solve first, then wait only what is left of the gate: the solve
+            # (~8s) runs inside the ~15s ad gate instead of after it.
+            if current.get("verification") and token is None:
+                # Mark before solving: the solve time counts against the gate.
+                token_at = time.monotonic()
+                token = self._get_verification_token(current)
+            self._wait_for_unlock(current, since=token_at)
+            # Only the wait right after a solve gets the credit; later retries
+            # use the server's fresh remainingMs.
+            token_at = None
 
             body: dict[str, Any] = {"gateToken": current.get("gateToken")}
-            if current.get("verificationToken"):
-                body["verificationToken"] = current["verificationToken"]
+            if token:
+                body["verificationToken"] = token
 
             response = self.scraper.post(
                 f"{self.api_base}/watch/session/claim",
@@ -418,18 +451,26 @@ class IdlixResolver:
 
             if claim.get("kind") == "pentos":
                 return claim
-
-            self._reject_turnstile(claim)
             if claim.get("kind") not in ("gate", "pending"):
                 raise ResolveError(
                     f"Unexpected session claim response: {claim.get('kind')!r}"
                 )
             current = {**current, **claim}
+            if claim.get("verification"):
+                # Claim re-issued the challenge; solve it again for the retry.
+                token_at = time.monotonic()
+                token = self._get_verification_token(claim)
 
         raise ResolveError("Playback session did not unlock after 12 attempts")
 
-    def _wait_for_unlock(self, gate: dict[str, Any]) -> None:
-        """Sleep until the server-side ad gate opens."""
+    def _wait_for_unlock(
+        self, gate: dict[str, Any], since: float | None = None
+    ) -> None:
+        """Sleep until the server-side ad gate opens.
+
+        ``since`` is a ``time.monotonic()`` mark set before a Turnstile solve;
+        the time already spent solving is subtracted from the remaining wait.
+        """
         unlock_at = gate.get("unlockAt")
         server_now = gate.get("serverNow")
         if isinstance(unlock_at, (int, float)) and isinstance(server_now, (int, float)):
@@ -437,6 +478,9 @@ class IdlixResolver:
         else:
             remaining = gate.get("remainingMs")
             wait = remaining / 1000.0 if isinstance(remaining, (int, float)) else 0
+
+        if since is not None:
+            wait -= time.monotonic() - since
 
         if wait > 0:
             # Cap each wait so a bogus value cannot hang the process forever.

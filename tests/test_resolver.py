@@ -2,6 +2,7 @@
 """Tests for the browser-free IDLIX API resolver."""
 
 import json
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -327,6 +328,93 @@ class TestMovieResolution(unittest.TestCase):
         with self.assertRaises(TurnstileRequired):
             resolver.resolve("https://z3.idlixku.com/movie/guarded")
 
+    def test_turnstile_solved_and_token_sent(self):
+        scraper = FakeScraper()
+        scraper.add(
+            "GET",
+            "https://z3.idlixku.com/api/movies/guarded",
+            make_response(
+                200, {"id": "guarded-id", "title": "Guarded", "hasVideo": True}
+            ),
+        )
+        scraper.add(
+            "GET",
+            "https://z3.idlixku.com/api/watch/play-info/movie/guarded-id",
+            make_response(
+                200,
+                {
+                    "kind": "gate",
+                    "gateToken": "gate-token",
+                    "serverNow": 1000,
+                    "unlockAt": 1000,
+                    "verification": {
+                        "siteKey": "turnstile-site-key",
+                        "action": "play",
+                    },
+                },
+            ),
+        )
+        scraper.add(
+            "POST",
+            "https://z3.idlixku.com/api/watch/session/claim",
+            make_response(200, CLAIM),
+        )
+        scraper.add(
+            "POST",
+            "https://e2e.majorplay.net/api/play",
+            make_response(200, REDEEM),
+        )
+
+        solved = []
+
+        def solver(verification):
+            solved.append(verification)
+            return "turnstile-token"
+
+        resolver = IdlixResolver(
+            scraper=scraper, sleep=lambda _: None, solve_turnstile=solver
+        )
+        result = resolver.resolve("https://z3.idlixku.com/movie/guarded")
+
+        self.assertEqual(result.config_url, REDEEM["url"])
+        self.assertEqual(
+            solved, [{"siteKey": "turnstile-site-key", "action": "play"}]
+        )
+        self.assertEqual(
+            scraper.post_calls[0][1]["json"],
+            {"gateToken": "gate-token", "verificationToken": "turnstile-token"},
+        )
+
+    def test_turnstile_solver_without_token_raises(self):
+        scraper = FakeScraper()
+        scraper.add(
+            "GET",
+            "https://z3.idlixku.com/api/movies/guarded",
+            make_response(
+                200, {"id": "guarded-id", "title": "Guarded", "hasVideo": True}
+            ),
+        )
+        scraper.add(
+            "GET",
+            "https://z3.idlixku.com/api/watch/play-info/movie/guarded-id",
+            make_response(
+                200,
+                {
+                    "kind": "gate",
+                    "gateToken": "gate-token",
+                    "serverNow": 1000,
+                    "unlockAt": 1000,
+                    "verification": {"siteKey": "turnstile-site-key"},
+                },
+            ),
+        )
+
+        resolver = IdlixResolver(
+            scraper=scraper, sleep=lambda _: None, solve_turnstile=lambda _: None
+        )
+        with self.assertRaises(TurnstileRequired):
+            resolver.resolve("https://z3.idlixku.com/movie/guarded")
+
     def test_no_video_raises(self):
         scraper = FakeScraper()
         scraper.add(
@@ -364,6 +452,22 @@ class TestMovieResolution(unittest.TestCase):
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
         with self.assertRaises(ResolveError):
             resolver.resolve("https://z3.idlixku.com/movie/broken")
+
+
+class TestGateWait(unittest.TestCase):
+    def test_solver_time_is_subtracted_from_wait(self):
+        """Solve runs inside the gate wait, not after it."""
+        resolver = IdlixResolver(scraper=FakeScraper())
+        slept = []
+        resolver._sleep = slept.append
+
+        resolver._wait_for_unlock(
+            {"unlockAt": 15_000, "serverNow": 0},
+            since=time.monotonic() - 8,
+        )
+
+        self.assertEqual(len(slept), 1)
+        self.assertAlmostEqual(slept[0], 7.25, delta=0.3)
 
 
 class TestSeriesResolution(unittest.TestCase):
