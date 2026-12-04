@@ -83,7 +83,9 @@ class MajorPlayDownloader:
         self.scraper = requests.Session()
         self.scraper.headers.update({'User-Agent': BROWSER_USER_AGENT})
         self.resolver = IdlixResolver(
-            self.scraper, solve_turnstile=self._solve_turnstile
+            self.scraper,
+            solve_turnstile=self._solve_turnstile,
+            on_wait=self._gate_wait,
         )
         self.base_url = f"https://{IDLIX_HOST}/"
         self.video_name = None
@@ -116,6 +118,12 @@ class MajorPlayDownloader:
         """Solve the playback Turnstile challenge (Linux x86_64 only)."""
         self._log("Solving playback verification...", "step")
         return turnstile.solve(verification)
+
+    def _gate_wait(self, seconds):
+        """Show the server-side ad-gate countdown in the info panel."""
+        self.ui.set_info(
+            status=f"Waiting for playback gate: {int(seconds + 0.5)}s"
+        )
 
     @staticmethod
     def sanitize_filename(name):
@@ -926,6 +934,7 @@ class MajorPlayDownloader:
             self.add_subtitle(sub.get('url'), sub.get('name'), sub.get('language'))
 
         self._log("Config URL obtained via API", "ok")
+        self.ui.set_info(status="Playback ready")  # drop the gate countdown
         if resolved.subtitles:
             self._log(f"{len(resolved.subtitles)} subtitles from API", "ok")
         return True

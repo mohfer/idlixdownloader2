@@ -469,6 +469,18 @@ class TestGateWait(unittest.TestCase):
         self.assertEqual(len(slept), 1)
         self.assertAlmostEqual(slept[0], 7.25, delta=0.3)
 
+    def test_on_wait_reports_countdown_each_tick(self):
+        """With a countdown callback the wait ticks once per second."""
+        resolver = IdlixResolver(scraper=FakeScraper(), on_wait=lambda s: seen.append(s))
+        slept = []
+        resolver._sleep = slept.append
+        seen = []
+
+        resolver._wait_for_unlock({"unlockAt": 3_250, "serverNow": 0})
+
+        self.assertEqual([round(s, 2) for s in seen], [3.5, 2.5, 1.5, 0.5])
+        self.assertEqual([round(s, 2) for s in slept], [1.0, 1.0, 1.0, 0.5])
+
 
 class TestSeriesResolution(unittest.TestCase):
     def test_series_episode_flow(self):

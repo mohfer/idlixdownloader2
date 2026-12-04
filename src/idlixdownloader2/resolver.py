@@ -9,9 +9,10 @@ The IDLIX web player resolves a stream in four HTTP calls:
 4. ``POST {redeemUrl}`` with ``{"claim": ..., "mode": "browser"}``
 
 Step 2 returns a short "gate" that unlocks after ~15 seconds (the pre-roll
-ad).  The gate may also carry a Turnstile ``verification`` object; when it
-does, an injected solver (see ``turnstile.py``) supplies the token for step 3.
-Without a solver, :class:`TurnstileRequired` is raised.
+ad).  Anonymous visitors get a Turnstile ``verification`` object on that gate
+and are capped at 720p; a logged-in account (see ``auth.py``) is served 1080p
+and skips the challenge.  An injected solver (see ``turnstile.py``) handles the
+anonymous case; without one, :class:`TurnstileRequired` is raised.
 """
 
 from __future__ import annotations
@@ -113,6 +114,7 @@ class IdlixResolver:
         api_base: str = API_BASE,
         sleep: Callable[[float], None] = time.sleep,
         solve_turnstile: Callable[[dict[str, Any]], str | None] | None = None,
+        on_wait: Callable[[float], None] | None = None,
     ):
         if scraper is None:
             import requests
@@ -126,6 +128,9 @@ class IdlixResolver:
         # or None when this platform cannot solve it.  Injected by the
         # downloader so this class stays free of the native dependency.
         self._solve_turnstile = solve_turnstile
+        # Called once per second while the ad gate is still closed, with the
+        # server-supplied number of seconds left.
+        self._on_wait = on_wait
         self.api_base = api_base.rstrip("/")
         self._sleep = sleep
         self._headers = {
@@ -482,9 +487,20 @@ class IdlixResolver:
         if since is not None:
             wait -= time.monotonic() - since
 
-        if wait > 0:
-            # Cap each wait so a bogus value cannot hang the process forever.
-            self._sleep(min(wait + 0.25, 16.0))
+        if wait <= 0:
+            return
+
+        # Cap each wait so a bogus value cannot hang the process forever.
+        wait = min(wait + 0.25, 16.0)
+        # Countdown comes from the server's own unlockAt/serverNow pair.
+        if self._on_wait is None:
+            self._sleep(wait)
+            return
+        while wait > 0:
+            self._on_wait(wait)
+            tick = min(1.0, wait)
+            self._sleep(tick)
+            wait -= tick
 
     def _redeem(self, claim: dict[str, Any], timeout: int) -> dict[str, Any]:
         """Exchange a playback claim for the actual master playlist URL."""
