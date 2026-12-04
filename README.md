@@ -31,6 +31,9 @@ No URL hunting, no page rendering, and no browser process.
 > [!IMPORTANT]
 > FFmpeg is required for the final mux. The downloader handles the HLS/fMP4 part itself.
 
+> [!WARNING]
+> Downloading currently works on **Linux x86_64 only**. IDLIX asks for a Cloudflare Turnstile token before playback, and the no-browser solver (`cfsolve-python`) publishes Linux x86_64 wheels only. On Windows/macOS the app still installs and browses, but the download stops with `TurnstileRequired`.
+
 No browser is required. `plyer` is optional (desktop notification only).
 
 ## Installation
@@ -157,7 +160,7 @@ IDLIX's player resolves a stream in four HTTP calls:
 > The ~15 second gate is enforced by the server. Claiming earlier returns `kind: "pending"` with `remainingMs`; the resolver waits and retries automatically.
 
 > [!NOTE]
-> When `play-info` returns a Turnstile `verification` object, the token is solved locally with [`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python) (no browser) while the gate counts down, then sent as `verificationToken` to the claim call. `cfsolve-python` only publishes Linux x86_64 wheels; on other platforms the install still succeeds and titles that require verification stop with a `TurnstileRequired` error.
+> When `play-info` returns a Turnstile `verification` object, the token is solved locally with [`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python) (no browser) while the gate counts down, then sent as `verificationToken` to the claim call. `cfsolve-python` only publishes Linux x86_64 wheels, so this step is what limits downloads to Linux today.
 
 ### Download and mux
 
