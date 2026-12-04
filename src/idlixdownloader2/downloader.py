@@ -1210,314 +1210,35 @@ class MajorPlayDownloader:
         self.year = None
 
         try:
-            # Step 1: Get video info (best effort; the API resolver can also
-            # provide the title if the page itself is blocked).
-            try:
-                if not self.get_video_info(target_url):
-                    return False
-            except DownloadCancelled:
-                raise
-            except Exception as e:
-                self._log(f"Failed to read page metadata: {e}", "warn")
-                if not auto_extract and not self.config_url:
-                    return False
-                self.video_name = self.sanitize_filename(
-                    target_url.rstrip('/').split('/')[-1].split('?', 1)[0]
-                )
-            self.title = self.video_name
-
-            # Step 2: Resolve playback through the HTTP API.
-            if not self.config_url and auto_extract:
-                self.resolve_via_api(target_url, season=season, episode=episode)
-                if not self.config_url:
-                    self._log("HTTP resolver failed", "error")
-                    return False
-            elif not self.config_url:
-                self._log("[2/6] Config URL required (or auto_extract mode)", "step")
+            if not self._prepare_target(
+                target_url, auto_extract=auto_extract,
+                season=season, episode=episode,
+            ):
                 return False
-            # Manual mode: config_url already set — skip resolution
-            if self.title is None:
-                self.title = self.video_name
-
-            # Year fallback from the page slug when the API had none.
-            if self.year is None:
-                try:
-                    parsed = self.resolver.parse_page_url(target_url)
-                    self.year = year_from_slug(parsed.get('slug'))
-                except Exception:
-                    self.year = None
-
-            if season is not None and episode is not None:
-                target_label = f"{self.title} S{season:02d}E{episode:02d}"
-            else:
-                target_label = self.title
-            year_display = f" ({self.year})" if self.year else ""
-            self.ui.set_info(
-                title=self.title,
-                year=self.year,
-                target=target_label,
-            )
-            self._log(f"Title: {self.title}{year_display}")
 
             # Output layout (needs title + year, both known by now)
             paths = self.output_paths(self.title, self.year, season, episode)
             self._log(f"Output: {paths['output']}")
 
-            # Check for existing download to offer resume
-            self.resume_mode = False
-            metadata = self.load_state(paths['state_file'])
-            legacy = None
-            if metadata is None:
-                legacy = self.find_legacy_state(self.title, season, episode)
-                if legacy:
-                    legacy_dir, metadata = legacy
-                    self._log(
-                        "Previous download (old layout) found — "
-                        "quality & subtitle settings can be reused.",
-                        "warn",
-                    )
-            if metadata:
-                segments_dir = (
-                    f"output/{legacy_dir}/segments"
-                    if legacy
-                    else paths['segments_dir']
-                )
-                if os.path.exists(segments_dir):
-                    segment_count = len(
-                        [f for f in os.listdir(segments_dir)
-                         if f.endswith('.m4s')]
-                    )
-                else:
-                    segment_count = 0
-                if segment_count or metadata:
-                    self._log("Previous download found:", "warn")
-                    res = metadata.get('resolution', 'unknown')
-                    bw = metadata.get('bandwidth')
-                    if res and res != 'unknown' and bw:
-                        quality_display = f"{res} ({bw // 1000} kbps)"
-                    elif bw:
-                        quality_display = f"{bw // 1000} kbps"
-                    else:
-                        quality_display = res or 'unknown'
-                    self._log(f"Quality: {quality_display}")
-                    # Old state without bandwidth can't safely resume multi-unknown masters
-                    if bw is None and (not res or res == 'unknown'):
-                        self._log(
-                            "Quality info incomplete — choose Start fresh",
-                            "warn",
-                        )
-                    sub_info = metadata.get('subtitle')
-                    self._log(f"Subtitle: {self.format_subtitle_label(sub_info)}")
-                    self._log(f"Segments: {segment_count} files")
-
-                    resume = self.ui.confirm_resume(
-                        f"{quality_display}  ·  "
-                        f"Subtitle: {self.format_subtitle_label(sub_info)}  ·  "
-                        f"{segment_count} segments"
-                    )
-                    if resume is None:
-                        self._log("Cancelled.", "warn")
-                        return False
-
-                    if resume:
-                        self.resume_mode = True
-                        self.saved_resolution = metadata.get('resolution')
-                        self.saved_bandwidth = metadata.get('bandwidth')
-                        self.saved_subtitle = metadata.get('subtitle')
-                        self._log("Continuing with saved settings", "ok")
-                        if legacy:
-                            self._log(
-                                "New layout in use; old segments are not moved.",
-                                "info",
-                            )
-                    else:
-                        import shutil
-                        if legacy:
-                            legacy_segments = f"output/{legacy_dir}/segments"
-                            legacy_state = f"output/{legacy_dir}/download_state.json"
-                            if os.path.exists(legacy_segments):
-                                shutil.rmtree(legacy_segments)
-                                self._log(
-                                    f"Deleted {segment_count} old segments", "ok"
-                                )
-                            if os.path.exists(legacy_state):
-                                os.remove(legacy_state)
-                        else:
-                            if os.path.exists(paths['segments_dir']):
-                                shutil.rmtree(paths['segments_dir'])
-                                self._log(
-                                    f"Deleted {segment_count} old segments", "ok"
-                                )
-                            if os.path.exists(paths['state_file']):
-                                os.remove(paths['state_file'])
+            if not self._check_resume(paths, season, episode):
+                return False
 
             # Step 3/4: Get config playlist
             if not self.get_config_playlist():
                 return False
             self.ui.set_info(quality=getattr(self, 'selected_quality_label', None))
 
-            # Step 4/5: Check subtitles
-            subtitle_url = None
-            subtitle_handled_by_resume = False  # Flag to skip prompting when resume mode handles it
+            subtitle = self._choose_subtitle()
+            if subtitle is None:
+                return False
+            subtitle_url, subtitle_language_code, subtitle_language_name = subtitle
 
-            if self.subtitles:
-                # Check if resuming with saved subtitle choice
-                if hasattr(self, 'resume_mode') and self.resume_mode and hasattr(self, 'saved_subtitle'):
-                    if self.saved_subtitle is not None:
-                        # Match by base URL (ignore JWT token in query params)
-                        saved_base_url = self.saved_subtitle.get('url', '').split('?')[0]
-                        for sub_info in self.subtitles:
-                            sub_base_url = sub_info['url'].split('?')[0]
-                            if sub_base_url == saved_base_url:
-                                subtitle_url = sub_info['url']  # fresh URL with new JWT
-                                self._log(
-                                    f"Using saved subtitle: "
-                                    f"{self.format_subtitle_label(sub_info)}",
-                                    "ok",
-                                )
-                                subtitle_handled_by_resume = True
-                                break
-                        if not subtitle_handled_by_resume:
-                            self._log(
-                                "Saved subtitle not available, choose manually",
-                                "warn",
-                            )
-                    else:
-                        # saved_subtitle is None - user previously chose no subtitle
-                        self._log("Skipping subtitle (previous choice: none)")
-                        subtitle_handled_by_resume = True
-
-                # Batch downloads reuse the first episode's subtitle choice.
-                if (
-                    not subtitle_handled_by_resume
-                    and self.batch_mode
-                    and self.preferred_subtitle_language is not None
-                ):
-                    if self.preferred_subtitle_language == '':
-                        self._log("Skipping subtitle (previous choice)")
-                        subtitle_handled_by_resume = True
-                    elif self.preferred_subtitle_language == '__first__':
-                        sub_info = self.subtitles[0]
-                        subtitle_url = sub_info['url']
-                        self._log(
-                            f"Using previous subtitle: "
-                            f"{self.format_subtitle_label(sub_info)}",
-                            "ok",
-                        )
-                        subtitle_handled_by_resume = True
-                    else:
-                        for sub_info in self.subtitles:
-                            code, _ = self.resolve_subtitle_language(sub_info)
-                            if code == self.preferred_subtitle_language:
-                                subtitle_url = sub_info['url']
-                                self._log(
-                                    f"Using previous subtitle: "
-                                    f"{self.format_subtitle_label(sub_info)}",
-                                    "ok",
-                                )
-                                subtitle_handled_by_resume = True
-                                break
-                        if not subtitle_handled_by_resume:
-                            self._log("Previous subtitle not available; skipping")
-                            subtitle_handled_by_resume = True
-
-                # Prompt for subtitle selection if not handled by resume mode
-                if not subtitle_handled_by_resume and len(self.subtitles) == 1:
-                    sub_info = self.subtitles[0]
-                    label = self.format_subtitle_label(sub_info)
-                    self._log(f"Subtitle found: {label}", "info")
-                    include_subtitle = self.ui.confirm_subtitle(label)
-                    if include_subtitle is None:
-                        self._log("Cancelled.", "warn")
-                        return False
-                    if include_subtitle:
-                        subtitle_url = sub_info['url']
-                    else:
-                        self._log("Subtitle skipped")
-                elif not subtitle_handled_by_resume:
-                    self._log(f"{len(self.subtitles)} subtitles found", "info")
-                    labels = [
-                        self.format_subtitle_label(sub_info, index=i + 1)
-                        for i, sub_info in enumerate(self.subtitles)
-                    ]
-                    labels.append("Skip subtitle")
-                    # Cross-session preference becomes the default choice.
-                    stored_sub = load_preferences().get('subtitle')
-                    default_idx = 0
-                    if stored_sub == '':
-                        default_idx = len(self.subtitles)  # "Skip subtitle"
-                    elif isinstance(stored_sub, str):
-                        for idx, sub_info in enumerate(self.subtitles):
-                            code, _ = self.resolve_subtitle_language(sub_info)
-                            if code == stored_sub:
-                                default_idx = idx
-                                break
-                    index = self.ui.select_subtitle(labels, default=default_idx)
-                    if index is None:
-                        self._log("Cancelled.", "warn")
-                        return False
-                    if index == len(self.subtitles):
-                        self._log("Subtitle skipped")
-                    else:
-                        sub_info = self.subtitles[index]
-                        subtitle_url = sub_info['url']
-                        self._log(
-                            "Subtitle selected: "
-                            f"{self.format_subtitle_label(sub_info, index=index + 1)}",
-                            "ok",
-                        )
-
-            # Resolve the selected subtitle's real language once, for both the
-            # state file and the MKV track metadata.
-            subtitle_language_code = None
-            subtitle_language_name = None
-            if subtitle_url:
-                selected_sub = next(
-                    (s for s in self.subtitles if s['url'] == subtitle_url), None
-                )
-                subtitle_language_code, subtitle_language_name = (
-                    self.resolve_subtitle_language(selected_sub)
-                )
-
-            if self.batch_mode:
-                if subtitle_url:
-                    self.preferred_subtitle_language = (
-                        subtitle_language_code or '__first__'
-                    )
-                else:
-                    self.preferred_subtitle_language = ''
-
-            subtitle_display = (
-                subtitle_language_name
-                or (self.format_subtitle_label(subtitle_url) if subtitle_url else None)
-            )
-            self.ui.set_info(
-                subtitle=(
-                    subtitle_display
-                    if subtitle_url
-                    else "No subtitle"
-                )
-            )
-
-            # Save metadata for resume capability (only in normal mode, not resume mode)
-            if not hasattr(self, 'resume_mode') or not self.resume_mode:
-                # Find subtitle info if subtitle was selected
-                subtitle_info = None
-                if subtitle_url:
-                    for sub in self.subtitles:
-                        if sub['url'] == subtitle_url:
-                            subtitle_info = sub.copy()  # Make a copy so we don't modify the original
-                            if subtitle_language_code:
-                                subtitle_info['language'] = subtitle_language_code
-                            if subtitle_language_name:
-                                subtitle_info['language_name'] = subtitle_language_name
-                            break
-                self.save_state(
-                    paths['state_file'],
-                    self.selected_resolution,
-                    subtitle_info,
-                    getattr(self, 'selected_bandwidth', None),
-                    label=paths['display'],
+            # Save metadata for resume capability (only in normal mode, not
+            # resume mode).
+            if not getattr(self, 'resume_mode', False):
+                self._save_resume_state(
+                    paths, subtitle_url,
+                    subtitle_language_code, subtitle_language_name,
                 )
 
             # Step 5/6: Download
@@ -1555,6 +1276,315 @@ class MajorPlayDownloader:
             import traceback
             self._log(traceback.format_exc(), "error")
             return False
+
+    def _prepare_target(self, target_url, auto_extract, season, episode):
+        """Fetch page metadata and resolve the config URL (Steps 1-2)."""
+        # Step 1: Get video info (best effort; the API resolver can also
+        # provide the title if the page itself is blocked).
+        try:
+            if not self.get_video_info(target_url):
+                return False
+        except DownloadCancelled:
+            raise
+        except Exception as e:
+            self._log(f"Failed to read page metadata: {e}", "warn")
+            if not auto_extract and not self.config_url:
+                return False
+            self.video_name = self.sanitize_filename(
+                target_url.rstrip('/').split('/')[-1].split('?', 1)[0]
+            )
+        self.title = self.video_name
+
+        # Step 2: Resolve playback through the HTTP API.
+        if not self.config_url and auto_extract:
+            self.resolve_via_api(target_url, season=season, episode=episode)
+            if not self.config_url:
+                self._log("HTTP resolver failed", "error")
+                return False
+        elif not self.config_url:
+            self._log("[2/6] Config URL required (or auto_extract mode)", "step")
+            return False
+        # Manual mode: config_url already set — skip resolution
+        if self.title is None:
+            self.title = self.video_name
+
+        # Year fallback from the page slug when the API had none.
+        if self.year is None:
+            try:
+                parsed = self.resolver.parse_page_url(target_url)
+                self.year = year_from_slug(parsed.get('slug'))
+            except Exception:
+                self.year = None
+
+        if season is not None and episode is not None:
+            target_label = f"{self.title} S{season:02d}E{episode:02d}"
+        else:
+            target_label = self.title
+        year_display = f" ({self.year})" if self.year else ""
+        self.ui.set_info(
+            title=self.title,
+            year=self.year,
+            target=target_label,
+        )
+        self._log(f"Title: {self.title}{year_display}")
+        return True
+
+    def _check_resume(self, paths, season, episode):
+        """Offer resume of a previous download. False when cancelled."""
+        self.resume_mode = False
+        metadata = self.load_state(paths['state_file'])
+        legacy = None
+        if metadata is None:
+            legacy = self.find_legacy_state(self.title, season, episode)
+            if legacy:
+                legacy_dir, metadata = legacy
+                self._log(
+                    "Previous download (old layout) found — "
+                    "quality & subtitle settings can be reused.",
+                    "warn",
+                )
+        if not metadata:
+            return True
+
+        segments_dir = (
+            f"output/{legacy_dir}/segments"
+            if legacy
+            else paths['segments_dir']
+        )
+        if os.path.exists(segments_dir):
+            segment_count = len(
+                [f for f in os.listdir(segments_dir) if f.endswith('.m4s')]
+            )
+        else:
+            segment_count = 0
+
+        self._log("Previous download found:", "warn")
+        res = metadata.get('resolution', 'unknown')
+        bw = metadata.get('bandwidth')
+        if res and res != 'unknown' and bw:
+            quality_display = f"{res} ({bw // 1000} kbps)"
+        elif bw:
+            quality_display = f"{bw // 1000} kbps"
+        else:
+            quality_display = res or 'unknown'
+        self._log(f"Quality: {quality_display}")
+        # Old state without bandwidth can't safely resume multi-unknown masters
+        if bw is None and (not res or res == 'unknown'):
+            self._log(
+                "Quality info incomplete — choose Start fresh",
+                "warn",
+            )
+        sub_info = metadata.get('subtitle')
+        self._log(f"Subtitle: {self.format_subtitle_label(sub_info)}")
+        self._log(f"Segments: {segment_count} files")
+
+        resume = self.ui.confirm_resume(
+            f"{quality_display}  ·  "
+            f"Subtitle: {self.format_subtitle_label(sub_info)}  ·  "
+            f"{segment_count} segments"
+        )
+        if resume is None:
+            self._log("Cancelled.", "warn")
+            return False
+
+        if resume:
+            self.resume_mode = True
+            self.saved_resolution = metadata.get('resolution')
+            self.saved_bandwidth = metadata.get('bandwidth')
+            self.saved_subtitle = metadata.get('subtitle')
+            self._log("Continuing with saved settings", "ok")
+            if legacy:
+                self._log(
+                    "New layout in use; old segments are not moved.",
+                    "info",
+                )
+        else:
+            import shutil
+            if legacy:
+                legacy_segments = f"output/{legacy_dir}/segments"
+                legacy_state = f"output/{legacy_dir}/download_state.json"
+                if os.path.exists(legacy_segments):
+                    shutil.rmtree(legacy_segments)
+                    self._log(f"Deleted {segment_count} old segments", "ok")
+                if os.path.exists(legacy_state):
+                    os.remove(legacy_state)
+            else:
+                if os.path.exists(paths['segments_dir']):
+                    shutil.rmtree(paths['segments_dir'])
+                    self._log(f"Deleted {segment_count} old segments", "ok")
+                if os.path.exists(paths['state_file']):
+                    os.remove(paths['state_file'])
+        return True
+
+    def _choose_subtitle(self):
+        """Pick a subtitle track (Step 4/5).
+
+        Returns ``(url, language_code, language_name)`` where ``url`` may be
+        ``None`` when subtitles are skipped, or ``None`` when cancelled.
+        """
+        subtitle_url = None
+        subtitle_handled_by_resume = False  # Flag to skip prompting when resume mode handles it
+
+        if self.subtitles:
+            # Check if resuming with saved subtitle choice
+            if getattr(self, 'resume_mode', False) and hasattr(self, 'saved_subtitle'):
+                if self.saved_subtitle is not None:
+                    # Match by base URL (ignore JWT token in query params)
+                    saved_base_url = self.saved_subtitle.get('url', '').split('?')[0]
+                    for sub_info in self.subtitles:
+                        sub_base_url = sub_info['url'].split('?')[0]
+                        if sub_base_url == saved_base_url:
+                            subtitle_url = sub_info['url']  # fresh URL with new JWT
+                            self._log(
+                                f"Using saved subtitle: "
+                                f"{self.format_subtitle_label(sub_info)}",
+                                "ok",
+                            )
+                            subtitle_handled_by_resume = True
+                            break
+                    if not subtitle_handled_by_resume:
+                        self._log(
+                            "Saved subtitle not available, choose manually",
+                            "warn",
+                        )
+                else:
+                    # saved_subtitle is None - user previously chose no subtitle
+                    self._log("Skipping subtitle (previous choice: none)")
+                    subtitle_handled_by_resume = True
+
+            # Batch downloads reuse the first episode's subtitle choice.
+            if (
+                not subtitle_handled_by_resume
+                and self.batch_mode
+                and self.preferred_subtitle_language is not None
+            ):
+                if self.preferred_subtitle_language == '':
+                    self._log("Skipping subtitle (previous choice)")
+                    subtitle_handled_by_resume = True
+                elif self.preferred_subtitle_language == '__first__':
+                    sub_info = self.subtitles[0]
+                    subtitle_url = sub_info['url']
+                    self._log(
+                        f"Using previous subtitle: "
+                        f"{self.format_subtitle_label(sub_info)}",
+                        "ok",
+                    )
+                    subtitle_handled_by_resume = True
+                else:
+                    for sub_info in self.subtitles:
+                        code, _ = self.resolve_subtitle_language(sub_info)
+                        if code == self.preferred_subtitle_language:
+                            subtitle_url = sub_info['url']
+                            self._log(
+                                f"Using previous subtitle: "
+                                f"{self.format_subtitle_label(sub_info)}",
+                                "ok",
+                            )
+                            subtitle_handled_by_resume = True
+                            break
+                    if not subtitle_handled_by_resume:
+                        self._log("Previous subtitle not available; skipping")
+                        subtitle_handled_by_resume = True
+
+            # Prompt for subtitle selection if not handled by resume mode
+            if not subtitle_handled_by_resume and len(self.subtitles) == 1:
+                sub_info = self.subtitles[0]
+                label = self.format_subtitle_label(sub_info)
+                self._log(f"Subtitle found: {label}", "info")
+                include_subtitle = self.ui.confirm_subtitle(label)
+                if include_subtitle is None:
+                    self._log("Cancelled.", "warn")
+                    return None
+                if include_subtitle:
+                    subtitle_url = sub_info['url']
+                else:
+                    self._log("Subtitle skipped")
+            elif not subtitle_handled_by_resume:
+                self._log(f"{len(self.subtitles)} subtitles found", "info")
+                labels = [
+                    self.format_subtitle_label(sub_info, index=i + 1)
+                    for i, sub_info in enumerate(self.subtitles)
+                ]
+                labels.append("Skip subtitle")
+                # Cross-session preference becomes the default choice.
+                stored_sub = load_preferences().get('subtitle')
+                default_idx = 0
+                if stored_sub == '':
+                    default_idx = len(self.subtitles)  # "Skip subtitle"
+                elif isinstance(stored_sub, str):
+                    for idx, sub_info in enumerate(self.subtitles):
+                        code, _ = self.resolve_subtitle_language(sub_info)
+                        if code == stored_sub:
+                            default_idx = idx
+                            break
+                index = self.ui.select_subtitle(labels, default=default_idx)
+                if index is None:
+                    self._log("Cancelled.", "warn")
+                    return None
+                if index == len(self.subtitles):
+                    self._log("Subtitle skipped")
+                else:
+                    sub_info = self.subtitles[index]
+                    subtitle_url = sub_info['url']
+                    self._log(
+                        "Subtitle selected: "
+                        f"{self.format_subtitle_label(sub_info, index=index + 1)}",
+                        "ok",
+                    )
+
+        # Resolve the selected subtitle's real language once, for both the
+        # state file and the MKV track metadata.
+        subtitle_language_code = None
+        subtitle_language_name = None
+        if subtitle_url:
+            selected_sub = next(
+                (s for s in self.subtitles if s['url'] == subtitle_url), None
+            )
+            subtitle_language_code, subtitle_language_name = (
+                self.resolve_subtitle_language(selected_sub)
+            )
+
+        if self.batch_mode:
+            if subtitle_url:
+                self.preferred_subtitle_language = (
+                    subtitle_language_code or '__first__'
+                )
+            else:
+                self.preferred_subtitle_language = ''
+
+        subtitle_display = (
+            subtitle_language_name
+            or (self.format_subtitle_label(subtitle_url) if subtitle_url else None)
+        )
+        self.ui.set_info(
+            subtitle=(
+                subtitle_display
+                if subtitle_url
+                else "No subtitle"
+            )
+        )
+        return subtitle_url, subtitle_language_code, subtitle_language_name
+
+    def _save_resume_state(self, paths, subtitle_url,
+                           subtitle_language_code, subtitle_language_name):
+        """Write the resume state file for a normal (non-resume) run."""
+        subtitle_info = None
+        if subtitle_url:
+            for sub in self.subtitles:
+                if sub['url'] == subtitle_url:
+                    subtitle_info = sub.copy()  # Don't modify the original
+                    if subtitle_language_code:
+                        subtitle_info['language'] = subtitle_language_code
+                    if subtitle_language_name:
+                        subtitle_info['language_name'] = subtitle_language_name
+                    break
+        self.save_state(
+            paths['state_file'],
+            self.selected_resolution,
+            subtitle_info,
+            getattr(self, 'selected_bandwidth', None),
+            label=paths['display'],
+        )
 
 def main(argv=None):
     prog = os.path.basename(sys.argv[0])
