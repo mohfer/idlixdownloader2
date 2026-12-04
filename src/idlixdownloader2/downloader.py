@@ -19,6 +19,7 @@ from threading import Lock, Event
 
 from . import tui
 from .resolver import (
+    IDLIX_HOST,
     IdlixResolver,
     TurnstileRequired,
     year_from_slug,
@@ -81,7 +82,7 @@ class MajorPlayDownloader:
             browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True}
         )
         self.resolver = IdlixResolver(self.scraper)
-        self.base_url = "https://z2.idlixku.com/"
+        self.base_url = f"https://{IDLIX_HOST}/"
         self.video_name = None
         self.config_url = None
         self.config_expires_at = None
@@ -228,8 +229,8 @@ class MajorPlayDownloader:
     def _http_get(self, url, timeout=30, retries=3, headers=None):
         """GET with retries for transient CDN resets and 5xx responses."""
         request_headers = {
-            'Referer': 'https://z2.idlixku.com/',
-            'Origin': 'https://z2.idlixku.com',
+            'Referer': f'https://{IDLIX_HOST}/',
+            'Origin': f'https://{IDLIX_HOST}',
             'Accept': '*/*',
         }
         if headers:

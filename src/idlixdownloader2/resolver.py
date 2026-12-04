@@ -16,6 +16,7 @@ is raised; the downloader is browser-free and cannot continue in that case.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -23,8 +24,16 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 
-API_BASE = "https://z2.idlixku.com/api"
-ORIGIN = "https://z2.idlixku.com"
+# The IDLIX domain rotates periodically (z -> z2 -> z3 ...). It is centralized
+# here so a rotation is a one-line change. For an emergency override without
+# editing code, set IDLIXDOWNLOADER_BASE_URL (full URL or bare host).
+_DEFAULT_IDLIX_HOST = "z3.idlixku.com"
+IDLIX_HOST = os.environ.get("IDLIXDOWNLOADER_BASE_URL") or _DEFAULT_IDLIX_HOST
+if "://" in IDLIX_HOST:
+    IDLIX_HOST = urlparse(IDLIX_HOST).netloc or _DEFAULT_IDLIX_HOST
+
+API_BASE = f"https://{IDLIX_HOST}/api"
+ORIGIN = f"https://{IDLIX_HOST}"
 
 _MOVIE_RE = r"/(?:watch/)?movies?/([^/?#]+)"
 _SERIES_RE = r"/(?:watch/)?series/([^/?#]+)(?:/season/(\d+)/episode/(\d+))?"

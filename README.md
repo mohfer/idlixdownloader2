@@ -1,6 +1,6 @@
 # idlixdownloader2
 
-A fast, browser-free downloader for [IDLIX](https://z2.idlixku.com). Browse the homepage or search, pick seasons and episodes with the keyboard, choose quality and subtitles, and get a ready-to-play MKV.
+A fast, browser-free downloader for [IDLIX](https://z3.idlixku.com). Browse the homepage or search, pick seasons and episodes with the keyboard, choose quality and subtitles, and get a ready-to-play MKV.
 
 No URL hunting, no page rendering, and no browser process.
 
@@ -83,16 +83,16 @@ You can skip the home screen and pass a page URL directly:
 
 ```bash
 # Movie
-uv run idlixdownloader2 "https://z2.idlixku.com/movie/toy-story-5-2026"
+uv run idlixdownloader2 "https://z3.idlixku.com/movie/toy-story-5-2026"
 
 # Specific episode
-uv run idlixdownloader2 "https://z2.idlixku.com/series/oh-my-guard-2026/season/1/episode/1"
+uv run idlixdownloader2 "https://z3.idlixku.com/series/oh-my-guard-2026/season/1/episode/1"
 ```
 
 For a parent series URL, the TUI opens the season/episode pickers. Skip the menus with explicit flags:
 
 ```bash
-uv run idlixdownloader2 "https://z2.idlixku.com/series/oh-my-guard-2026" --season 1 --episode 2
+uv run idlixdownloader2 "https://z3.idlixku.com/series/oh-my-guard-2026" --season 1 --episode 2
 ```
 
 ### Manual config URL
@@ -100,7 +100,7 @@ uv run idlixdownloader2 "https://z2.idlixku.com/series/oh-my-guard-2026" --seaso
 If you already have a MajorPlay config URL, pass it as the second argument to skip API resolution:
 
 ```bash
-uv run idlixdownloader2 "https://z2.idlixku.com/movie/..." "https://e2e.majorplay.net/.../config.json?t=JWT_TOKEN"
+uv run idlixdownloader2 "https://z3.idlixku.com/movie/..." "https://e2e.majorplay.net/.../config.json?t=JWT_TOKEN"
 ```
 
 ### Output layout

@@ -237,7 +237,7 @@ class TestVideoInfo(unittest.TestCase):
         mock_response.text = '<div data-postid="12345">Content</div><meta itemprop="name" content="Test Movie">'
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
-            result = self.downloader.get_video_info('https://z2.idlixku.com/movie/test')
+            result = self.downloader.get_video_info('https://z3.idlixku.com/movie/test')
             self.assertTrue(result)
             self.assertEqual(self.downloader.video_name, 'Test Movie')
 
@@ -248,7 +248,7 @@ class TestVideoInfo(unittest.TestCase):
         mock_response.text = '<html><body>No meta tag</body></html>'
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
-            result = self.downloader.get_video_info('https://z2.idlixku.com/movie/toy-story-5')
+            result = self.downloader.get_video_info('https://z3.idlixku.com/movie/toy-story-5')
             self.assertTrue(result)
             self.assertEqual(self.downloader.video_name, 'toy-story-5')
 
@@ -259,7 +259,7 @@ class TestVideoInfo(unittest.TestCase):
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
             with self.assertRaises(Exception) as context:
-                self.downloader.get_video_info('https://z2.idlixku.com/movie/test')
+                self.downloader.get_video_info('https://z3.idlixku.com/movie/test')
             self.assertIn('Failed to fetch page', str(context.exception))
 
 
@@ -704,7 +704,7 @@ class TestSeriesSelection(unittest.TestCase):
         self.downloader = MajorPlayDownloader()
         self.ui = FakeUI()
         self.downloader.ui = self.ui
-        self.url = "https://z2.idlixku.com/series/the-pitt-2025"
+        self.url = "https://z3.idlixku.com/series/the-pitt-2025"
         self.seasons = [
             {'seasonNumber': 1, 'episodeCount': 2, 'isPublished': True},
             {'seasonNumber': 2, 'episodeCount': 2, 'isPublished': True},
@@ -813,7 +813,7 @@ class TestSeriesSelection(unittest.TestCase):
         )
 
     def test_movie_url_is_unchanged(self):
-        url = "https://z2.idlixku.com/movie/toy-story-5-2026"
+        url = "https://z3.idlixku.com/movie/toy-story-5-2026"
         self.assertEqual(
             self.downloader.prepare_series_targets(url),
             [(url, None, None)],
@@ -866,7 +866,7 @@ class TestTuiFallback(unittest.TestCase):
         self.assertIsNone(run_app.call_args[0][0])
 
     def test_cli_passes_url_to_tui(self):
-        url = 'https://z2.idlixku.com/movie/x'
+        url = 'https://z3.idlixku.com/movie/x'
         with patch('idlixdownloader2.tui.is_interactive', return_value=True), \
                 patch(
                     'idlixdownloader2.tui.run_app', return_value=0
@@ -882,7 +882,7 @@ class TestTuiPageUrl(unittest.TestCase):
             tui.DownloaderApp._page_url(
                 {"slug": "the-pitt-2025", "contentType": "tv_series"}
             ),
-            "https://z2.idlixku.com/series/the-pitt-2025",
+            "https://z3.idlixku.com/series/the-pitt-2025",
         )
 
     def test_movie_result(self):
@@ -890,7 +890,7 @@ class TestTuiPageUrl(unittest.TestCase):
             tui.DownloaderApp._page_url(
                 {"slug": "toy-story-5-2026", "contentType": "movie"}
             ),
-            "https://z2.idlixku.com/movie/toy-story-5-2026",
+            "https://z3.idlixku.com/movie/toy-story-5-2026",
         )
 
     def test_missing_slug(self):
