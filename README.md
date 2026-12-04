@@ -122,6 +122,26 @@ If you already have a MajorPlay config URL, pass it as the second argument to sk
 uv run idlixdownloader2 "https://z3.idlixku.com/movie/..." "https://e2e.majorplay.net/.../config.json?t=JWT_TOKEN"
 ```
 
+### Account login (1080p)
+
+Anonymous playback is capped at 720p and takes the Turnstile challenge. A
+logged-in account gets the plan's quality (the free "Regular" plan is 1080p)
+and skips the challenge.
+
+```bash
+cp .env.example .env    # then fill in IDLIX_IDENTIFIER and IDLIX_PASSWORD
+```
+
+The `.env` file is gitignored. Real environment variables override it. The
+login session is cached in `~/.config/idlixdownloader2/auth.json` and reused
+until the server rejects it, so the account's device limit is not consumed on
+every run. If the limit is already full, the login uses the same
+"replace existing session" option as the website.
+
+If login fails, the downloader logs the reason and continues anonymously
+(720p).
+
+
 ### Output layout
 
 ```text

@@ -17,6 +17,8 @@ from urllib.parse import quote, urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Event
 
+from . import auth
+from . import config
 from . import tui
 from . import turnstile
 from .resolver import (
@@ -80,6 +82,7 @@ def save_preferences(**fields):
 
 class MajorPlayDownloader:
     def __init__(self):
+        config.init()
         self.scraper = requests.Session()
         self.scraper.headers.update({'User-Agent': BROWSER_USER_AGENT})
         self.resolver = IdlixResolver(
@@ -87,6 +90,8 @@ class MajorPlayDownloader:
             solve_turnstile=self._solve_turnstile,
             on_wait=self._gate_wait,
         )
+        self._login_attempted = False
+        self.account_quality = None
         self.base_url = f"https://{IDLIX_HOST}/"
         self.video_name = None
         self.config_url = None
@@ -124,6 +129,33 @@ class MajorPlayDownloader:
         self.ui.set_info(
             status=f"Waiting for playback gate: {int(seconds + 0.5)}s"
         )
+
+    def _ensure_login(self):
+        """Log in once per session when credentials are configured.
+
+        A logged-in account is served 1080p and skips the Turnstile gate.
+        Without credentials the downloader stays anonymous (720p + solver).
+        """
+        if self._login_attempted:
+            return True
+        self._login_attempted = True
+        identifier = config.get("IDLIX_IDENTIFIER")
+        password = config.get("IDLIX_PASSWORD")
+        if not identifier or not password:
+            return False
+        ok, user, error = auth.login_cached(self.scraper, identifier, password)
+        if not ok:
+            self._log(
+                f"IDLIX login failed ({error}); continuing anonymously (720p)",
+                "warn",
+            )
+            return False
+        plan = (user or {}).get('plan') or {}
+        self.account_quality = plan.get('quality')
+        name = (user or {}).get('displayName') or (user or {}).get('username')
+        quality = self.account_quality or 'unknown quality'
+        self._log(f"Logged in as {name or identifier} ({quality})", "ok")
+        return True
 
     @staticmethod
     def sanitize_filename(name):
@@ -907,6 +939,7 @@ class MajorPlayDownloader:
     def resolve_via_api(self, url, season=None, episode=None):
         """Resolve the stream through IDLIX's own API (no browser)."""
         self._log("[2/6] Resolving playback via IDLIX API (no browser)...", "step")
+        self._ensure_login()
 
         try:
             resolved = self.resolver.resolve(url, season=season, episode=episode)

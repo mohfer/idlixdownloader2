@@ -51,3 +51,6 @@ output/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local config (contains login credentials)
+.env
