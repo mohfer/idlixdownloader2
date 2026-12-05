@@ -28,7 +28,7 @@ No URL hunting, no page rendering, and no browser process.
 - **Drill-down selection** — `Space` selects a whole season, `Enter` opens its episode list (or confirms a selected season), `a` toggles select-all/clear-all. Downloaded episodes are marked with `✔`.
 - **Download dashboard** — two columns: title/quality/subtitle + per-stage progress (video/audio, speed and ETA) on the left, structured log panel on the right (`d` toggles debug lines).
 - **Browser-free** — playback is resolved through IDLIX's HTTP API, not by opening a page.
-- **Account login** — credentials from `.env`; the cached session skips the anonymous Turnstile challenge and serves your plan's quality.
+- **Account login (optional)** — credentials from `.env`; skips the Turnstile challenge and serves your plan's quality instead of the anonymous 720p cap.
 - **Quality and subtitle pickers** — centered modal menus with bandwidth-aware quality selection and correct ISO 639-2 subtitle tags (`eng`/`ind`).
 - **Batch downloads** — quality and subtitle choices are asked once and reused for the rest of the batch.
 - **Resume support** — interrupted downloads keep segment progress and saved quality/subtitle preferences; resume matches by bandwidth.
@@ -44,13 +44,13 @@ No URL hunting, no page rendering, and no browser process.
 - **Python 3.13+**
 - **[uv](https://docs.astral.sh/uv/)**
 - **FFmpeg** available on `PATH` — verify with `ffmpeg -version`
-- **An IDLIX account** — set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` (see [Login](#login))
+- **An IDLIX account (optional)** — set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` for 1080p and to skip Turnstile (see [Login](#login))
 
 > [!IMPORTANT]
 > FFmpeg is required for the final mux. The downloader handles the HLS/fMP4 part itself.
 
 > [!WARNING]
-> **Downloading requires a logged-in IDLIX account.** Anonymous playback now gets a Cloudflare Turnstile challenge that the no-browser solver (`cfsolve-python`) does not get past, so the run stops with `TurnstileRequired`. A logged-in session skips the challenge. Browsing and search work without credentials. Linux x86_64 is the tested platform; the solver wheel only exists there, but a logged-in session does not need it.
+> **Anonymous downloads work on Linux x86_64 only.** IDLIX asks for a Cloudflare Turnstile token before anonymous playback, and the no-browser solver (`cfsolve-python`) publishes Linux x86_64 wheels only. On Windows/macOS the app still installs and browses, but an anonymous download stops with `TurnstileRequired`. Logging in skips the challenge on any platform and lifts the anonymous 720p cap to your plan's quality.
 
 No browser is required. `plyer` is optional (desktop notification only).
 
@@ -64,10 +64,11 @@ uv sync
 
 ## Login
 
-Downloading needs an IDLIX account. Anonymous playback is served a Cloudflare
-Turnstile challenge that the bundled solver does not pass, so the run stops
-with `TurnstileRequired`. A logged-in session skips the challenge and is served
-the account plan's quality (the free "Regular" plan is 1080p).
+Login is optional. Each run logs in only when `IDLIX_IDENTIFIER` and
+`IDLIX_PASSWORD` are set. Without credentials the downloader stays anonymous:
+on Linux x86_64 the Turnstile challenge is solved by the bundled no-browser
+solver and playback is capped at 720p. A logged-in session skips the challenge
+and is served the account plan's quality (the free "Regular" plan is 1080p).
 
 ```bash
 cp .env.example .env    # then fill in IDLIX_IDENTIFIER and IDLIX_PASSWORD
@@ -82,9 +83,9 @@ already full, the login uses the same "replace existing session" option as the
 website.
 
 If login fails, the downloader logs the API's reason and continues anonymously,
-which then stops at the Turnstile step above. Fix the credentials and re-run.
-Passing a MajorPlay config URL as the second argument skips API resolution, so
-that mode needs no login.
+so on Linux x86_64 the download still runs at 720p. Fix the credentials and
+re-run for the plan's quality. Passing a MajorPlay config URL as the second
+argument skips API resolution, so that mode needs no login.
 
 ## Usage
 
@@ -203,7 +204,7 @@ IDLIX's player resolves a stream in these HTTP calls (login only when configured
 > The ~15 second gate is enforced by the server. Claiming earlier returns `kind: "pending"` with `remainingMs`; the resolver waits and retries automatically.
 
 > [!NOTE]
-> A logged-in session skips the Turnstile `verification` object that anonymous `play-info` responses carry. Without credentials the resolver still tries the bundled no-browser solver ([`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python)) while the gate counts down and sends the token as `verificationToken`. That path is Linux x86_64 only and does not currently get anonymous playback through.
+> A logged-in session skips the Turnstile `verification` object that anonymous `play-info` responses carry. Without credentials the resolver solves it with the bundled no-browser solver ([`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python)) while the gate counts down, then sends the token as `verificationToken`. `cfsolve-python` only publishes Linux x86_64 wheels, so this is what limits anonymous downloads to Linux today.
 
 ### Download and mux
 
@@ -262,7 +263,7 @@ idlixdownloader2/
 **Resolution fails**
 
 - Transient API/CDN failures are retried automatically; run again first.
-- A `TurnstileRequired` error means the API served an anonymous verification challenge. Set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` and re-run; the bundled solver is not a working fallback today.
+- A `TurnstileRequired` error means the API wants anonymous verification and the solver is missing or failed. It is installed automatically on Linux x86_64 only; set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` to skip the challenge on any platform.
 - Check that the title still exists on IDLIX.
 
 **Claim stays `pending`**
