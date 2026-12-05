@@ -11,10 +11,10 @@
 [![Python](https://img.shields.io/badge/Python-3.13%2B-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![uv](https://img.shields.io/badge/uv-package%20manager-de5fe9?style=flat-square)](https://docs.astral.sh/uv/)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-required-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org)
-[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-fcc624?style=flat-square&logo=linux&logoColor=black)](#requirements)
+[![Platform](https://img.shields.io/badge/tested%20on-Linux%20x86__64-fcc624?style=flat-square&logo=linux&logoColor=black)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[Features](#features) • [Requirements](#requirements) • [Installation](#installation) • [Usage](#usage) • [How it works](#how-it-works) • [Troubleshooting](#troubleshooting)
+[Features](#features) • [Requirements](#requirements) • [Installation](#installation) • [Login](#login) • [Usage](#usage) • [How it works](#how-it-works) • [Troubleshooting](#troubleshooting)
 
 A fast, browser-free downloader for [IDLIX](https://z3.idlixku.com). Browse the homepage or search, pick seasons and episodes with the keyboard, choose quality and subtitles, and get a ready-to-play MKV.
 
@@ -28,6 +28,7 @@ No URL hunting, no page rendering, and no browser process.
 - **Drill-down selection** — `Space` selects a whole season, `Enter` opens its episode list (or confirms a selected season), `a` toggles select-all/clear-all. Downloaded episodes are marked with `✔`.
 - **Download dashboard** — two columns: title/quality/subtitle + per-stage progress (video/audio, speed and ETA) on the left, structured log panel on the right (`d` toggles debug lines).
 - **Browser-free** — playback is resolved through IDLIX's HTTP API, not by opening a page.
+- **Account login** — credentials from `.env`; the cached session skips the anonymous Turnstile challenge and serves your plan's quality.
 - **Quality and subtitle pickers** — centered modal menus with bandwidth-aware quality selection and correct ISO 639-2 subtitle tags (`eng`/`ind`).
 - **Batch downloads** — quality and subtitle choices are asked once and reused for the rest of the batch.
 - **Resume support** — interrupted downloads keep segment progress and saved quality/subtitle preferences; resume matches by bandwidth.
@@ -43,12 +44,13 @@ No URL hunting, no page rendering, and no browser process.
 - **Python 3.13+**
 - **[uv](https://docs.astral.sh/uv/)**
 - **FFmpeg** available on `PATH` — verify with `ffmpeg -version`
+- **An IDLIX account** — set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` (see [Login](#login))
 
 > [!IMPORTANT]
 > FFmpeg is required for the final mux. The downloader handles the HLS/fMP4 part itself.
 
 > [!WARNING]
-> Downloading currently works on **Linux x86_64 only**. IDLIX asks for a Cloudflare Turnstile token before playback, and the no-browser solver (`cfsolve-python`) publishes Linux x86_64 wheels only. On Windows/macOS the app still installs and browses, but the download stops with `TurnstileRequired`.
+> **Downloading requires a logged-in IDLIX account.** Anonymous playback now gets a Cloudflare Turnstile challenge that the no-browser solver (`cfsolve-python`) does not get past, so the run stops with `TurnstileRequired`. A logged-in session skips the challenge. Browsing and search work without credentials. Linux x86_64 is the tested platform; the solver wheel only exists there, but a logged-in session does not need it.
 
 No browser is required. `plyer` is optional (desktop notification only).
 
@@ -59,6 +61,30 @@ git clone https://github.com/mohfer/idlixdownloader2.git
 cd idlixdownloader2
 uv sync
 ```
+
+## Login
+
+Downloading needs an IDLIX account. Anonymous playback is served a Cloudflare
+Turnstile challenge that the bundled solver does not pass, so the run stops
+with `TurnstileRequired`. A logged-in session skips the challenge and is served
+the account plan's quality (the free "Regular" plan is 1080p).
+
+```bash
+cp .env.example .env    # then fill in IDLIX_IDENTIFIER and IDLIX_PASSWORD
+```
+
+The `.env` file is gitignored and read from the current directory (override
+with `IDLIXDOWNLOADER_ENV_FILE`). Real environment variables override it. The
+login session is cached in `~/.config/idlixdownloader2/auth.json` (override
+with `IDLIXDOWNLOADER_AUTH_FILE`) and reused until the server rejects it, so
+the account's device limit is not consumed on every run. If the limit is
+already full, the login uses the same "replace existing session" option as the
+website.
+
+If login fails, the downloader logs the API's reason and continues anonymously,
+which then stops at the Turnstile step above. Fix the credentials and re-run.
+Passing a MajorPlay config URL as the second argument skips API resolution, so
+that mode needs no login.
 
 ## Usage
 
@@ -89,10 +115,10 @@ All prompts stay inside the TUI. There is no switch back to plain terminal outpu
 | `a` | Select all / clear all |
 | `Enter` | Open a title, drill into a season, or confirm a selection |
 | `s` | Open search (`Esc` returns to the home screen) |
-| `Esc` | Go back, close a modal, or cancel the running download |
+| `Esc` | Go back, close a modal, or cancel the running download (quits on the home screen) |
 | `d` | Show/hide debug log lines |
 | `?` | Help overlay with all bindings |
-| `q` / `Ctrl+C` | Quit (asks for confirmation while a download is running) |
+| `q` / `Ctrl+C` | Quit (asks for confirmation) |
 
 Going back from the episode list returns to the season list, and back from the season list returns to the home screen.
 
@@ -122,26 +148,6 @@ If you already have a MajorPlay config URL, pass it as the second argument to sk
 uv run idlixdownloader2 "https://z3.idlixku.com/movie/..." "https://e2e.majorplay.net/.../config.json?t=JWT_TOKEN"
 ```
 
-### Account login (1080p)
-
-Anonymous playback is capped at 720p and takes the Turnstile challenge. A
-logged-in account gets the plan's quality (the free "Regular" plan is 1080p)
-and skips the challenge.
-
-```bash
-cp .env.example .env    # then fill in IDLIX_IDENTIFIER and IDLIX_PASSWORD
-```
-
-The `.env` file is gitignored. Real environment variables override it. The
-login session is cached in `~/.config/idlixdownloader2/auth.json` and reused
-until the server rejects it, so the account's device limit is not consumed on
-every run. If the limit is already full, the login uses the same
-"replace existing session" option as the website.
-
-If login fails, the downloader logs the reason and continues anonymously
-(720p).
-
-
 ### Output layout
 
 ```text
@@ -153,7 +159,7 @@ The release year comes from the API detail or the slug's `-YYYY` suffix and is o
 
 ### Resume an interrupted download
 
-Re-run the same command. If a state file and segments exist, the tool offers:
+Re-run the same command. If a state file exists, the tool offers:
 
 - **Resume** — reuse the saved quality/subtitle and skip completed segments.
 - **Start fresh** — delete old segments and start over.
@@ -184,19 +190,20 @@ Results include `contentType` and `slug`. Selecting a result builds `/movie/<slu
 
 ### Playback resolution
 
-IDLIX's player resolves a stream in four HTTP calls:
+IDLIX's player resolves a stream in these HTTP calls (login only when configured):
 
-1. `GET /api/movies/<slug>` or `/api/series/<slug>/season/<s>/episode/<e>` — content id
-2. `GET /api/watch/play-info/<type>/<id>` — gate token and unlock time
-3. Wait for the server-side gate (~15 seconds)
-4. `POST /api/watch/session/claim` — exchange the gate token for a playback claim
-5. `POST <redeemUrl>` — get the MajorPlay master playlist and subtitle tracks
+1. `POST /api/auth/login` — only when credentials are configured; the session is cached (see [Login](#login))
+2. `GET /api/movies/<slug>` or `/api/series/<slug>/season/<s>/episode/<e>` — content id
+3. `GET /api/watch/play-info/<type>/<id>` — gate token and unlock time
+4. Wait for the server-side gate (~15 seconds)
+5. `POST /api/watch/session/claim` — exchange the gate token for a playback claim
+6. `POST <redeemUrl>` — get the MajorPlay master playlist and subtitle tracks
 
 > [!NOTE]
 > The ~15 second gate is enforced by the server. Claiming earlier returns `kind: "pending"` with `remainingMs`; the resolver waits and retries automatically.
 
 > [!NOTE]
-> When `play-info` returns a Turnstile `verification` object, the token is solved locally with [`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python) (no browser) while the gate counts down, then sent as `verificationToken` to the claim call. `cfsolve-python` only publishes Linux x86_64 wheels, so this step is what limits downloads to Linux today.
+> A logged-in session skips the Turnstile `verification` object that anonymous `play-info` responses carry. Without credentials the resolver still tries the bundled no-browser solver ([`cfsolve-python`](https://github.com/iqbalmh18/cfsolve-python)) while the gate counts down and sends the token as `verificationToken`. That path is Linux x86_64 only and does not currently get anonymous playback through.
 
 ### Download and mux
 
@@ -224,11 +231,14 @@ idlixdownloader2/
 ├── src/idlixdownloader2/
 │   ├── __init__.py
 │   ├── __main__.py        # CLI entry point
+│   ├── auth.py            # account login + cached session cookies
+│   ├── config.py          # .env loader
 │   ├── downloader.py      # pipeline, logging, state, resume, FFmpeg mux
 │   ├── resolver.py        # homepage, search, HTTP API resolver
 │   ├── turnstile.py       # no-browser Turnstile solver (cfsolve-python)
 │   └── tui.py             # Textual app/screens, modals, console fallback
 ├── tests/
+│   ├── test_config.py
 │   ├── test_downloader.py
 │   └── test_resolver.py
 ├── output/                # downloads (gitignored)
@@ -246,13 +256,13 @@ idlixdownloader2/
 **Search shows no results**
 
 - Wait for the debounce to finish, or check your connection.
-- Try a shorter query (at least 2 characters).
+- Use at least 2 characters; 1-character queries are ignored.
 - If the API is unavailable, use URL mode as a workaround.
 
 **Resolution fails**
 
 - Transient API/CDN failures are retried automatically; run again first.
-- A `TurnstileRequired` error means the API wants verification and `cfsolve-python` is missing or failed. It is installed automatically on Linux x86_64 only.
+- A `TurnstileRequired` error means the API served an anonymous verification challenge. Set `IDLIX_IDENTIFIER` and `IDLIX_PASSWORD` in `.env` and re-run; the bundled solver is not a working fallback today.
 - Check that the title still exists on IDLIX.
 
 **Claim stays `pending`**
