@@ -14,7 +14,11 @@ from idlixdownloader2.downloader import (
     DownloadCancelled,
     load_preferences,
     main as cli_main,
+    parse_variants,
+    pick_variant,
     save_preferences,
+    tier_from_bandwidth,
+    tier_of_height,
 )
 from idlixdownloader2.tui import (
     format_console_event,
@@ -131,11 +135,10 @@ video-1080p.m3u8
         result = self.downloader.get_config_playlist()
         self.assertFalse(result)
 
-    def test_resume_matches_by_bandwidth_when_resolution_unknown(self):
-        """Resume must pick by bandwidth; all-unknown RESOLUTION collides otherwise"""
+    def test_resume_matches_by_tier_when_resolution_unknown(self):
+        """Resume matches the saved tier, not a per-title bitrate"""
         self.downloader.resume_mode = True
-        self.downloader.saved_resolution = 'unknown'
-        self.downloader.saved_bandwidth = 5800000
+        self.downloader.saved_quality = 1080
 
         mock_response = Mock()
         mock_response.status_code = 200
@@ -152,13 +155,53 @@ video-high.m3u8
             result = self.downloader.get_config_playlist()
             self.assertTrue(result)
             self.assertIn('video-high', self.downloader.video_playlist_url)
-            self.assertEqual(self.downloader.selected_bandwidth, 5800000)
+            self.assertEqual(self.downloader.selected_quality, 1080)
 
-    def test_resume_legacy_unknown_without_bandwidth_prompts(self):
-        """Legacy state with only resolution=unknown cannot safely auto-match"""
+    def test_resume_falls_back_to_nearest_tier(self):
+        """Picked 1080 but only 480+720 exist -> 720"""
         self.downloader.resume_mode = True
-        self.downloader.saved_resolution = 'unknown'
-        self.downloader.saved_bandwidth = None
+        self.downloader.saved_quality = 1080
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.text = '''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=700000,RESOLUTION=854x480
+video-low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720
+video-mid.m3u8
+'''
+
+        with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
+            result = self.downloader.get_config_playlist()
+            self.assertTrue(result)
+            self.assertIn('video-mid', self.downloader.video_playlist_url)
+
+    def test_label_uses_name_when_resolution_missing(self):
+        """Old-style masters carry NAME="720p" instead of RESOLUTION"""
+        self.downloader.resume_mode = True
+        self.downloader.saved_quality = 720
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.text = '''#EXTM3U
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=700000,NAME="360p"
+video-360.m3u8
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=3500000,NAME="720p"
+video-720.m3u8
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=5800000,NAME="1080p"
+video-1080.m3u8
+'''
+
+        with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
+            result = self.downloader.get_config_playlist()
+            self.assertTrue(result)
+            self.assertIn('video-720', self.downloader.video_playlist_url)
+            self.assertEqual(self.downloader.selected_quality_label, '720p')
+
+    def test_legacy_state_without_quality_prompts(self):
+        """Old state with only resolution=unknown cannot auto-match"""
+        self.downloader.resume_mode = True
+        self.downloader.saved_quality = None
 
         mock_response = Mock()
         mock_response.status_code = 200
@@ -177,10 +220,10 @@ video-high.m3u8
                 self.assertIn('video-high', self.downloader.video_playlist_url)
 
 
-    def test_batch_reuses_preferred_bandwidth(self):
+    def test_batch_reuses_preferred_tier(self):
         """Batch downloads should not re-prompt for quality"""
         self.downloader.batch_mode = True
-        self.downloader.preferred_bandwidth = 2500000
+        self.downloader.preferred_quality = 720
 
         mock_response = Mock()
         mock_response.status_code = 200
@@ -201,10 +244,10 @@ video-720p.m3u8
         mock_input.assert_not_called()
 
     def test_stored_preference_becomes_default_quality(self):
-        """A saved bandwidth is highlighted as the default in the prompt"""
+        """A saved tier is highlighted as the default in the prompt"""
         with patch(
             'idlixdownloader2.downloader.load_preferences',
-            return_value={'bandwidth': 2500000},
+            return_value={'quality': 720},
         ), patch('builtins.input', return_value='') as mock_input:
             mock_response = Mock()
             mock_response.status_code = 200
@@ -1033,6 +1076,79 @@ class TestCancelAndRetry(unittest.TestCase):
                 )
             self.assertEqual(len(result['segments']), 1)
             self.assertTrue(os.path.exists(result['segments'][0]))
+
+    def test_expired_jwt_renews_config_and_retries_segment(self):
+        """A 401 segment triggers a claim refresh and is retried with new URLs"""
+        playlist = Mock()
+        playlist.status_code = 200
+        playlist.text = "#EXTM3U\nseg-1.js\n"
+        expired = Mock()
+        expired.status_code = 401
+        ok = Mock()
+        ok.status_code = 200
+        ok.content = b"data"
+
+        def fake_http_get(url, **kwargs):
+            if "playlist.json" in url:
+                return playlist
+            if self.downloader.renewed and url.endswith("seg-1.js?t=new"):
+                return ok
+            return expired
+
+        self.downloader.renewed = False
+
+        def fake_renew():
+            self.downloader.renewed = True
+            self.downloader.video_playlist_url = "https://cdn.example/fresh/playlist.json?t=new"
+            return True
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(
+            self.downloader, "_http_get", side_effect=fake_http_get
+        ), patch.object(self.downloader, "_renew_playback", side_effect=fake_renew):
+            result = self.downloader.download_segments(
+                "https://cdn.example/playlist.json?t=old",
+                os.path.join(tmpdir, "video"),
+            )
+
+        self.assertEqual(len(result['segments']), 1)
+        self.assertTrue(self.downloader.renewed)
+
+
+class TestQualityTiers(unittest.TestCase):
+    """Real stream heights are bucketed into the player's 480/720/1080 tiers"""
+
+    def test_height_buckets(self):
+        for height, tier in [
+            (360, 480), (534, 480), (600, 720), (692, 720),
+            (800, 720), (900, 1080), (1038, 1080), (1080, 1080),
+        ]:
+            self.assertEqual(tier_of_height(height), tier, height)
+
+    def test_nearest_tier_prefers_higher_on_tie(self):
+        variants = [
+            {'tier': 480, 'bandwidth': 700000, 'height': 360, 'label': '480p'},
+            {'tier': 720, 'bandwidth': 3500000, 'height': 720, 'label': '720p'},
+        ]
+        self.assertEqual(pick_variant(variants, 1080)['tier'], 720)
+        self.assertEqual(pick_variant(variants, 480)['tier'], 480)
+
+    def test_bandwidth_is_last_resort(self):
+        self.assertEqual(tier_from_bandwidth(700000), 480)
+        self.assertEqual(tier_from_bandwidth(3500000), 720)
+        self.assertEqual(tier_from_bandwidth(5800000), 1080)
+
+    def test_parse_variants_prefers_resolution_over_name(self):
+        master = (
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=900000,NAME="534p"\n'
+            'data-a.json\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480\n'
+            'data-b.json\n'
+        )
+        variants = parse_variants(master)
+        self.assertEqual([v['label'] for v in variants], ['480p', '480p'])
+        self.assertEqual(variants[0]['url'], 'data-a.json')
+        self.assertEqual(variants[1]['url'], 'data-b.json')
 
 
 class TestItemLabels(unittest.TestCase):

@@ -29,9 +29,10 @@ No URL hunting, no page rendering, and no browser process.
 - **Download dashboard** — two columns: title/quality/subtitle + per-stage progress (video/audio, speed and ETA) on the left, structured log panel on the right (`d` toggles debug lines).
 - **Browser-free** — playback is resolved through IDLIX's HTTP API, not by opening a page.
 - **Account login (optional)** — credentials from `.env`; skips the Turnstile challenge and serves your plan's quality instead of the anonymous 720p cap.
-- **Quality and subtitle pickers** — centered modal menus with bandwidth-aware quality selection and correct ISO 639-2 subtitle tags (`eng`/`ind`).
+- **Quality and subtitle pickers** — centered modal menus with resolution-tier quality (480/720/1080) and correct ISO 639-2 subtitle tags (`eng`/`ind`).
 - **Batch downloads** — quality and subtitle choices are asked once and reused for the rest of the batch.
-- **Resume support** — interrupted downloads keep segment progress and saved quality/subtitle preferences; resume matches by bandwidth.
+- **Resume support** — interrupted downloads keep segment progress and saved quality/subtitle preferences; resume matches by resolution tier, not bitrate.
+- **Long downloads keep going** — an expired playback token is renewed in place (no re-login, no new ad gate), so a multi-hour series run finishes.
 - **Cross-session preferences** — after a successful download the chosen quality and subtitle language become the defaults next time.
 - **Cancellation** — `Esc` on the download screen stops at the next segment boundary; re-run later to resume.
 - **Parallel fetching** — five segment workers with automatic retries, one extra retry pass, and a failure summary if segments remain.
@@ -165,9 +166,11 @@ Re-run the same command. If a state file exists, the tool offers:
 - **Resume** — reuse the saved quality/subtitle and skip completed segments.
 - **Start fresh** — delete old segments and start over.
 
-Resume matches quality by **bandwidth**, so it still works when MajorPlay omits `RESOLUTION=` and only reports kbps. After a successful download the `.state`/`.segments` files are removed automatically, so the next run starts clean.
+Resume matches quality by **resolution tier**. Masters name heights inconsistently (`RESOLUTION=`, `NAME="720p"`, or neither), so heights are bucketed into 480/720/1080 and the nearest tier is used when the saved one is missing; bitrate is only a last-resort label. After a successful download the `.state`/`.segments` files are removed automatically, so the next run starts clean.
 
 Preferences (quality + subtitle) are stored in `~/.config/idlixdownloader2/preferences.json`; override the location with `IDLIXDOWNLOADER_CONFIG_DIR`.
+
+Tokens are refreshed in place: the 15-minute access token is renewed per episode, and a 60-minute config token that expires mid-download is replaced through the claim's renewal token (`refresh-claim` → `redeem`) — no gate and no new login.
 
 ## How it works
 
@@ -209,12 +212,12 @@ IDLIX's player resolves a stream in these HTTP calls (login only when configured
 ### Download and mux
 
 1. Parse the disguised M3U8 master playlist.
-2. Pick a video variant by bandwidth, plus the audio track and subtitles.
+2. Pick a video variant by resolution tier (480/720/1080), plus the audio track and subtitles.
 3. Download the init segment and all fMP4 fragments in parallel (5 workers, 3 attempts per segment, then one extra retry pass over failures).
 4. Concatenate `init + fragments` into a complete MP4.
 5. Mux video, audio, and subtitle into the final MKV.
 
-The JWT token from the master playlist is appended to variant and segment URLs. Subtitle URLs work without it.
+The JWT token from the master playlist is appended to variant and segment URLs. Subtitle URLs work without it. The token lives 60 minutes; when a segment returns 401/403 mid-download, the resolver mints a new claim with `POST /watch/session/refresh-claim` and redeems it for a fresh token, then retries the segment.
 
 ### State files
 
@@ -223,7 +226,7 @@ The JWT token from the master playlist is appended to variant and segment URLs. 
 | Movie | `output/<Title> (<year>)/download_state.json` | `output/<Title> (<year>)/segments/` |
 | Episode | `output/<Title> (<year>)/Season <SS>/.state/s<S>e<E>.json` | `.../Season <SS>/.segments/s<S>e<E>/` |
 
-State stores the label, resolution, bandwidth, subtitle info, and a timestamp. Both are removed after a successful download; a failed or cancelled run keeps them for resuming. State from the older flat layout is still detected and its quality/subtitle preferences are reused.
+State stores the label, quality tier, resolution, bandwidth, subtitle info, and a timestamp. Both are removed after a successful download; a failed or cancelled run keeps them for resuming. State from the older flat layout is still detected and its quality/subtitle preferences are reused.
 
 ## Project structure
 

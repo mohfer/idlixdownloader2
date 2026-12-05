@@ -48,6 +48,67 @@ class DownloadCancelled(Exception):
 
 
 # ---------------------------------------------------------------------------
+# Video quality tiers
+# ---------------------------------------------------------------------------
+# The player exposes 480/720/1080, but the streams behind them carry whatever
+# the release had (360p, 534p, 800p, 1038p...), so real heights are bucketed.
+# Bandwidth varies per title (an old 1080p can report the same BANDWIDTH as a
+# 720p), so it is only a last-resort label when the master names no height.
+def tier_of_height(height):
+    """Bucket a real pixel height into a player tier."""
+    if not height:
+        return None
+    if height < 600:
+        return 480
+    if height < 900:
+        return 720
+    return 1080
+
+
+def tier_from_bandwidth(bandwidth):
+    """Last-resort tier when the master has neither RESOLUTION nor NAME."""
+    if bandwidth >= 4_000_000:
+        return 1080
+    return 720 if bandwidth >= 1_200_000 else 480
+
+
+def parse_variants(master_playlist):
+    """Parse ``#EXT-X-STREAM-INF`` entries into ``{tier, bandwidth, url}``."""
+    variants = []
+    pending = None
+    for raw in master_playlist.splitlines():
+        line = raw.strip()
+        if line.startswith('#EXT-X-STREAM-INF'):
+            match = re.search(r'RESOLUTION=\d+x(\d+)', line)
+            height = int(match.group(1)) if match else None
+            if height is None:
+                match = re.search(r'NAME="(\d{3,4})p"', line)
+                height = int(match.group(1)) if match else None
+            match = re.search(r'BANDWIDTH=(\d+)', line)
+            bandwidth = int(match.group(1)) if match else 0
+            tier = tier_of_height(height) or tier_from_bandwidth(bandwidth)
+            pending = {
+                'height': height,
+                'bandwidth': bandwidth,
+                'tier': tier,
+                'label': f'{tier}p',
+            }
+            variants.append(pending)
+        elif line and not line.startswith('#') and pending is not None:
+            pending['url'] = line
+            pending = None
+    return variants
+
+
+def pick_variant(variants, target):
+    """Exact tier when available, else the nearest tier (ties go higher)."""
+    return min(
+        variants,
+        key=lambda v: (abs(v['tier'] - target), -v['tier'], -v['bandwidth']),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Saved preferences (quality / subtitle defaults between sessions)
 # ---------------------------------------------------------------------------
 def preferences_path() -> Path:
@@ -96,9 +157,13 @@ class MajorPlayDownloader:
         self.video_name = None
         self.config_url = None
         self.config_expires_at = None
+        self.playback_claim = None
+        self._renew_lock = Lock()
+        self._last_renew_at = 0.0
+        self.page_url = None
         self.subtitles = []  # List of subtitle URLs
         self.batch_mode = False
-        self.preferred_bandwidth = None
+        self.preferred_quality = None
         self.preferred_subtitle_language = None
         self.ui = tui.ConsoleUI()
         # Structured title metadata for output naming
@@ -131,13 +196,17 @@ class MajorPlayDownloader:
         )
 
     def _ensure_login(self):
-        """Log in once per session when credentials are configured.
+        """Keep the IDLIX session alive (access token lives 15 minutes).
 
-        A logged-in account is served 1080p and skips the Turnstile gate.
-        Without credentials the downloader stays anonymous (720p + solver).
+        Renewed on every episode: a long series run would otherwise hit 401
+        "Invalid token" on play-info partway through the batch.  A logged-in
+        account is served 1080p and skips the Turnstile gate; without
+        credentials the downloader stays anonymous (720p + solver).
         """
-        if self._login_attempted:
+        if auth.refresh_session(self.scraper):
             return True
+        if self._login_attempted:
+            return True  # already logged in; the refresh cookie is what expired
         self._login_attempted = True
         identifier = config.get("IDLIX_IDENTIFIER")
         password = config.get("IDLIX_PASSWORD")
@@ -150,8 +219,7 @@ class MajorPlayDownloader:
                 "warn",
             )
             return False
-        plan = (user or {}).get('plan') or {}
-        self.account_quality = plan.get('quality')
+        self.account_quality = ((user or {}).get('plan') or {}).get('quality')
         name = (user or {}).get('displayName') or (user or {}).get('username')
         quality = self.account_quality or 'unknown quality'
         self._log(f"Logged in as {name or identifier} ({quality})", "ok")
@@ -370,22 +438,8 @@ class MajorPlayDownloader:
         # Parse M3U8 master playlist
         master_playlist = response.text
 
-        # Extract variant playlists
-        variants = []
-        for line in master_playlist.split('\n'):
-            if line.startswith('#EXT-X-STREAM-INF'):
-                # Extract resolution and bandwidth
-                res_match = re.search(r'RESOLUTION=(\d+x\d+)', line)
-                bw_match = re.search(r'BANDWIDTH=(\d+)', line)
-                resolution = res_match.group(1) if res_match else 'unknown'
-                bandwidth = int(bw_match.group(1)) if bw_match else 0
-                variants.append({
-                    'resolution': resolution,
-                    'bandwidth': bandwidth,
-                })
-            elif line and not line.startswith('#') and variants:
-                # This is the playlist URL for the last variant
-                variants[-1]['url'] = line
+        # Variants carry a tier (480/720/1080), never a bitrate as identity.
+        variants = parse_variants(master_playlist)
 
         # Extract audio
         audio_url = None
@@ -426,79 +480,49 @@ class MajorPlayDownloader:
         if not variants:
             raise Exception("No video variants found in config")
 
-        def variant_label(v):
-            # RESOLUTION often missing on MajorPlay; bandwidth is the stable id
-            if v['resolution'] != 'unknown':
-                return f"{v['resolution']} ({v['bandwidth']//1000} kbps)"
-            return f"{v['bandwidth']//1000} kbps"
+        labels = [v['label'] for v in variants]
 
-        # Resume: match by bandwidth (unique). Resolution alone collides as "unknown".
+        # Resume: match the saved tier, still valid on a different bitrate.
         selected = None
         if getattr(self, 'resume_mode', False):
-            saved_bw = getattr(self, 'saved_bandwidth', None)
-            if saved_bw is not None:
-                for v in variants:
-                    if v['bandwidth'] == saved_bw:
-                        selected = v
-                        self._log(f"Using saved quality: {variant_label(selected)}", "ok")
-                        break
-            # Legacy state without bandwidth: only safe if resolution is unique & real
-            if selected is None:
-                saved_res = getattr(self, 'saved_resolution', None)
-                if saved_res and saved_res != 'unknown':
-                    matches = [v for v in variants if v['resolution'] == saved_res]
-                    if len(matches) == 1:
-                        selected = matches[0]
-                        self._log(f"Using saved quality: {variant_label(selected)}", "ok")
-            if selected is None:
+            target = getattr(self, 'saved_quality', None)
+            if target:
+                selected = pick_variant(variants, target)
+                self._log(f"Using saved quality: {selected['label']}", "ok")
+            else:
                 self._log("Saved quality not available, choose manually", "warn")
 
-        # Batch downloads reuse the first episode's quality when possible.
-        if (
-            selected is None
-            and getattr(self, 'preferred_bandwidth', None) is not None
-        ):
-            for v in variants:
-                if v['bandwidth'] == self.preferred_bandwidth:
-                    selected = v
-                    self._log(f"Using previous quality: {variant_label(selected)}", "ok")
-                    break
-            if selected is None:
-                selected = variants[
-                    variants.index(max(variants, key=lambda x: x['bandwidth']))
-                ]
-                self._log(
-                    f"Previous quality not available, using {variant_label(selected)}",
-                    "warn",
-                )
+        # Batch downloads reuse the first episode's tier without prompting.
+        if selected is None and getattr(self, 'preferred_quality', None):
+            selected = pick_variant(variants, self.preferred_quality)
+            self._log(f"Using previous quality: {selected['label']}", "ok")
 
-        # Prompt user to select resolution if not resuming
+        # Prompt user to select quality if not resuming
         if selected is None:
-            highest_idx = variants.index(max(variants, key=lambda x: x['bandwidth']))
-            # Cross-session preference becomes the highlighted default.
-            default_idx = highest_idx
-            stored_bw = load_preferences().get('bandwidth')
-            if isinstance(stored_bw, int):
-                for idx, v in enumerate(variants):
-                    if v['bandwidth'] == stored_bw:
-                        default_idx = idx
-                        break
-            index = self.ui.select_quality(
-                [variant_label(v) for v in variants],
-                default=default_idx,
+            stored = load_preferences().get('quality')
+            default_idx = variants.index(
+                pick_variant(variants, stored if isinstance(stored, int) else 1080)
             )
+            index = self.ui.select_quality(labels, default=default_idx)
             if index is None:
                 self._log("Cancelled.", "warn")
                 return False
             selected = variants[index]
-            self._log(f"Quality selected: {variant_label(selected)}", "ok")
+            self._log(
+                f"Quality selected: {selected['label']} "
+                f"({selected['bandwidth'] // 1000} kbps)",
+                "ok",
+            )
 
-        # Store for metadata / resume (bandwidth is the match key)
-        self.selected_resolution = selected['resolution']
+        # The tier is the resume/preference key; bitrate only breaks ties.
+        self.variants = variants
+        self.selected_quality = selected['tier']
+        self.selected_resolution = selected['height']
         self.selected_bandwidth = selected['bandwidth']
-        self.selected_quality_label = variant_label(selected)
+        self.selected_audio_url = audio_url
+        self.selected_quality_label = selected['label']
         if self.batch_mode:
-            self.preferred_bandwidth = self.selected_bandwidth
+            self.preferred_quality = self.selected_quality
 
         # Construct base without query
         base = self.config_url.rsplit('?', 1)[0].rsplit('/', 1)[0]
@@ -519,40 +543,7 @@ class MajorPlayDownloader:
         if response.status_code != 200:
             raise Exception(f"Failed to fetch playlist: {response.status_code}")
 
-        # Extract JWT token from playlist URL to pass to segments
-        jwt_token = ''
-        if '?' in playlist_url:
-            jwt_token = '?' + playlist_url.split('?', 1)[1]
-
-        # Parse init segment (EXT-X-MAP) and segment URLs
-        init_url = None
-        segments = []
-        for line in response.text.split('\n'):
-            line = line.strip()
-            if line.startswith('#EXT-X-MAP:'):
-                # Extract init segment URL
-                match = re.search(r'URI="([^"]+)"', line)
-                if match:
-                    init_url = match.group(1)
-                    # Resolve relative URL and preserve JWT token
-                    if not init_url.startswith('http'):
-                        base = playlist_url.rsplit('/', 1)[0].rsplit('?', 1)[0]
-                        init_url = urljoin(base + '/', init_url) + jwt_token
-                    elif '?' not in init_url:
-                        # Absolute CDN URL: the init segment is authenticated too
-                        init_url = init_url + jwt_token
-            elif line and not line.startswith('#'):
-                # Resolve segment URL and append JWT token
-                seg_url = line
-                if not seg_url.startswith('http'):
-                    # Relative URL - resolve against base and append JWT token
-                    base = playlist_url.rsplit('/', 1)[0].rsplit('?', 1)[0]
-                    seg_url = urljoin(base + '/', seg_url) + jwt_token
-                else:
-                    # Absolute URL - append JWT token if not already present
-                    if '?' not in seg_url:
-                        seg_url = seg_url + jwt_token
-                segments.append(seg_url)
+        segments, init_url = self._parse_media_playlist(response.text, playlist_url)
 
         if not segments:
             raise Exception("No segments found in playlist")
@@ -584,7 +575,16 @@ class MajorPlayDownloader:
                 try:
                     seg_response = self._http_get(seg_url, timeout=30, retries=1)
                     if seg_response.status_code != 200:
-                        # Debug logging for 401 errors
+                        # A 401/403 means the config JWT expired mid-download.
+                        if attempt == 0 and self._renew_playback():
+                            fresh = self._refreshed_urls(label)
+                            if fresh:
+                                segments[:], init_url = fresh[0], fresh[1]
+                                seg_url = segments[i - 1]
+                                if init_data is None and init_url:
+                                    new_init = self._http_get(init_url)
+                                    if new_init.status_code == 200:
+                                        init_data = new_init.content
                         if seg_response.status_code == 401:
                             self._log(f"Segment {i} got 401 Unauthorized", "debug")
                             self._log(f"URL: {seg_url[:100]}", "debug")
@@ -678,6 +678,92 @@ class MajorPlayDownloader:
 
         self._log(f"{completed}/{len(segments)} {label.lower()} segments done", "ok")
         return {'segments': segment_files, 'init_data': init_data}
+
+    @staticmethod
+    def _parse_media_playlist(text, playlist_url):
+        """Return ``(segment_urls, init_url)``, each carrying the JWT token."""
+        jwt_token = ''
+        if '?' in playlist_url:
+            jwt_token = '?' + playlist_url.split('?', 1)[1]
+
+        def resolve(url):
+            if url.startswith('http'):
+                return url if '?' in url else url + jwt_token
+            base = playlist_url.rsplit('/', 1)[0].rsplit('?', 1)[0]
+            return urljoin(base + '/', url) + jwt_token
+
+        init_url = None
+        segments = []
+        for raw in text.split('\n'):
+            line = raw.strip()
+            if line.startswith('#EXT-X-MAP:'):
+                match = re.search(r'URI="([^"]+)"', line)
+                if match:
+                    init_url = resolve(match.group(1))
+            elif line and not line.startswith('#'):
+                segments.append(resolve(line))
+        return segments, init_url
+
+    def _refreshed_urls(self, label):
+        """Re-list the current playlist with the renewed config token."""
+        playlist_url = (
+            self.video_playlist_url if label == 'Video' else self.audio_playlist_url
+        )
+        response = self._http_get(playlist_url)
+        if response.status_code != 200:
+            return None
+        return self._parse_media_playlist(response.text, playlist_url)
+
+    def _renew_playback(self):
+        """Mint a fresh config token without redoing the ad gate.
+
+        Uses the renewal token from the playback claim; falls back to a full
+        re-resolve when the claim itself is too old.  Concurrent workers that
+        already saw a renewal within the last minute skip it and reuse the
+        fresh URLs; a very long episode can still renew again later.
+        """
+        with self._renew_lock:
+            if time.monotonic() - self._last_renew_at < 60:
+                return False
+            self._last_renew_at = time.monotonic()
+
+            self._log("Playback token expired, refreshing session...", "step")
+            try:
+                self._ensure_login()
+                try:
+                    claim = self.resolver.refresh_claim(self.playback_claim)
+                except Exception as exc:
+                    self._log(
+                        f"Claim refresh failed ({exc}); re-resolving playback", "warn"
+                    )
+                    if not self.resolve_via_api(self.page_url):
+                        return False
+                    claim = self.playback_claim
+                redeem = self.resolver.redeem(claim)
+            except Exception as exc:
+                self._log(f"Playback token refresh failed: {exc}", "error")
+                return False
+
+            self.playback_claim = claim
+            self.config_url = redeem['url']
+            self.config_expires_at = redeem.get('expiresAt')
+            self._rebuild_playback_urls()
+            return True
+
+    def _rebuild_playback_urls(self):
+        """Point the video/audio playlists at the renewed config URL."""
+        response = self._http_get(self.config_url)
+        if response.status_code != 200:
+            raise Exception(f"Failed to get config: {response.status_code}")
+        jwt_token = '?' + self.config_url.split('?', 1)[1] if '?' in self.config_url else ''
+        base = self.config_url.rsplit('?', 1)[0].rsplit('/', 1)[0]
+        variant = pick_variant(self.variants, self.selected_quality)
+        self.video_playlist_url = urljoin(base + '/', variant['url']) + jwt_token
+        self.audio_playlist_url = (
+            urljoin(base + '/', self.selected_audio_url) + jwt_token
+            if self.selected_audio_url
+            else None
+        )
 
     @staticmethod
     def build_mux_command(video_complete, output_file, audio_complete=None,
@@ -849,12 +935,13 @@ class MajorPlayDownloader:
         return None
 
     def save_state(self, state_file, resolution, subtitle_info, bandwidth=None,
-                   label=None):
-        """Save download metadata for resume capability."""
+                   label=None, quality=None):
+        """Save download metadata for resume capability (quality is the tier)."""
         os.makedirs(os.path.dirname(state_file) or '.', exist_ok=True)
 
         metadata = {
             'label': label,
+            'quality': quality,
             'resolution': resolution,
             'bandwidth': bandwidth,
             'subtitle': subtitle_info,
@@ -940,6 +1027,7 @@ class MajorPlayDownloader:
         """Resolve the stream through IDLIX's own API (no browser)."""
         self._log("[2/6] Resolving playback via IDLIX API (no browser)...", "step")
         self._ensure_login()
+        self.page_url = url
 
         try:
             resolved = self.resolver.resolve(url, season=season, episode=episode)
@@ -956,6 +1044,7 @@ class MajorPlayDownloader:
 
         self.config_url = resolved.config_url
         self.config_expires_at = resolved.expires_at
+        self.playback_claim = resolved.claim
         if resolved.title:
             self.video_name = self.sanitize_filename(resolved.title)
         if resolved.base_title:
@@ -1250,6 +1339,7 @@ class MajorPlayDownloader:
         self.cancelled = False
         self.title = None
         self.year = None
+        self.playback_claim = None
 
         try:
             if not self._prepare_target(
@@ -1268,7 +1358,10 @@ class MajorPlayDownloader:
             # Step 3/4: Get config playlist
             if not self.get_config_playlist():
                 return False
-            self.ui.set_info(quality=getattr(self, 'selected_quality_label', None))
+            self.ui.set_info(
+                quality=getattr(self, 'selected_quality_label', None)
+            )
+            self._last_renew_at = 0.0
 
             subtitle = self._choose_subtitle()
             if subtitle is None:
@@ -1302,7 +1395,7 @@ class MajorPlayDownloader:
 
             # Persist cross-session preferences after a successful download.
             save_preferences(
-                bandwidth=getattr(self, 'selected_bandwidth', None),
+                quality=getattr(self, 'selected_quality', None),
                 subtitle=subtitle_language_code or '',
             )
 
@@ -1401,17 +1494,23 @@ class MajorPlayDownloader:
             segment_count = 0
 
         self._log("Previous download found:", "warn")
-        res = metadata.get('resolution', 'unknown')
-        bw = metadata.get('bandwidth')
-        if res and res != 'unknown' and bw:
-            quality_display = f"{res} ({bw // 1000} kbps)"
-        elif bw:
-            quality_display = f"{bw // 1000} kbps"
-        else:
-            quality_display = res or 'unknown'
+        # State from before tiers stored only resolution/bandwidth: migrate
+        # that to a tier once, so the match key is uniform.
+        saved_quality = metadata.get('quality')
+        if not saved_quality:
+            height = metadata.get('resolution')
+            if isinstance(height, str):
+                match = re.search(r'(\d+)\s*$', height)
+                height = int(match.group(1)) if match else None
+            saved_quality = tier_of_height(height) if isinstance(height, int) else None
+        if not saved_quality and metadata.get('bandwidth'):
+            saved_quality = tier_from_bandwidth(metadata['bandwidth'])
+        quality_display = (
+            f"{saved_quality}p" if saved_quality
+            else metadata.get('resolution') or 'unknown'
+        )
         self._log(f"Quality: {quality_display}")
-        # Old state without bandwidth can't safely resume multi-unknown masters
-        if bw is None and (not res or res == 'unknown'):
+        if not saved_quality:
             self._log(
                 "Quality info incomplete — choose Start fresh",
                 "warn",
@@ -1431,8 +1530,7 @@ class MajorPlayDownloader:
 
         if resume:
             self.resume_mode = True
-            self.saved_resolution = metadata.get('resolution')
-            self.saved_bandwidth = metadata.get('bandwidth')
+            self.saved_quality = saved_quality
             self.saved_subtitle = metadata.get('subtitle')
             self._log("Continuing with saved settings", "ok")
             if legacy:
@@ -1626,6 +1724,7 @@ class MajorPlayDownloader:
             subtitle_info,
             getattr(self, 'selected_bandwidth', None),
             label=paths['display'],
+            quality=getattr(self, 'selected_quality', None),
         )
 
 def main(argv=None):

@@ -65,6 +65,7 @@ CLAIM = {
     "videoId": "video-id",
     "maxHeight": 1080,
     "qualityLadder": [1080, 720],
+    "renewalToken": "renew-me",
 }
 REDEEM = {
     "code": "ok",
@@ -119,6 +120,40 @@ class TestUrlParsing(unittest.TestCase):
             IdlixResolver.parse_page_url("https://z3.idlixku.com/search?q=test")
 
 
+class TestClaimRenewal(unittest.TestCase):
+    """refresh_claim mints a new claim from the renewal token, no gate"""
+
+    def test_refresh_claim_posts_renewal_token(self):
+        scraper = FakeScraper()
+        scraper.add(
+            "POST",
+            "https://z3.idlixku.com/api/watch/session/refresh-claim",
+            make_response(200, {**CLAIM, "claim": "claim-token-2"}),
+        )
+        resolver = IdlixResolver(scraper=scraper)
+
+        renewed = resolver.refresh_claim({"renewalToken": "renew-me"})
+
+        self.assertEqual(renewed["claim"], "claim-token-2")
+        self.assertEqual(
+            scraper.post_calls[0][1]["json"], {"renewalToken": "renew-me"}
+        )
+
+    def test_refresh_claim_rejects_missing_token(self):
+        with self.assertRaises(ResolveError):
+            IdlixResolver(scraper=FakeScraper()).refresh_claim({})
+
+    def test_redeem_public_wrapper(self):
+        scraper = FakeScraper()
+        scraper.add(
+            "POST", "https://z3.idlixku.com/api/watch/session/redeem",
+            make_response(200, REDEEM),
+        )
+        resolver = IdlixResolver(scraper=scraper)
+        redeemed = resolver.redeem({"claim": "c", "redeemUrl": "/watch/session/redeem"})
+        self.assertEqual(redeemed["url"], REDEEM["url"])
+
+
 class TestMovieResolution(unittest.TestCase):
     def test_gate_claim_redeem_flow(self):
         scraper = FakeScraper()
@@ -170,6 +205,9 @@ class TestMovieResolution(unittest.TestCase):
         self.assertEqual(result.video_id, "video-id")
         self.assertEqual(result.max_height, 1080)
         self.assertEqual(result.quality_ladder, [1080, 720])
+        # The claim is kept so a long download can renew its config token.
+        self.assertIn("renewalToken", result.claim)
+        self.assertEqual(result.claim["claim"], "claim-token")
         self.assertEqual(
             result.subtitles,
             [

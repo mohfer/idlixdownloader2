@@ -79,6 +79,9 @@ class ResolvedStream:
     base_title: str | None = None
     # Release year (from the API detail or the slug), used for output naming.
     year: int | None = None
+    # The playback claim (with ``renewalToken``) so a long download can mint
+    # a new config token without redoing the 15s gate or Turnstile solve.
+    claim: dict[str, Any] = field(default_factory=dict)
 
 
 def year_from_slug(slug: str) -> int | None:
@@ -532,6 +535,42 @@ class IdlixResolver:
             raise ResolveError("Redeem response has no master playlist URL")
         return data
 
+    def refresh_claim(self, claim: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
+        """Mint a fresh playback claim from ``claim["renewalToken"]``.
+
+        The player uses this when a claim expires: no ad gate, no Turnstile.
+        The resumed claim is valid for hours again, so the next redeem gets a
+        new 60-minute config token.
+        """
+        renewal_token = (claim or {}).get("renewalToken")
+        if not renewal_token:
+            raise ResolveError("Playback claim has no renewalToken")
+
+        response = self.scraper.post(
+            f"{self.api_base}/watch/session/refresh-claim",
+            json={"renewalToken": renewal_token},
+            headers=self._headers,
+            timeout=timeout,
+        )
+        if response.status_code != 200:
+            raise ResolveError(
+                f"Claim refresh failed: HTTP {response.status_code} "
+                f"{_short(response.text)}"
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ResolveError("Claim refresh returned non-JSON") from exc
+
+        if data.get("kind") != "pentos" or not data.get("claim"):
+            raise ResolveError("Claim refresh returned an invalid session")
+        return data
+
+    def redeem(self, claim: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
+        """Redeem an existing claim for a fresh ``url``/``expiresAt``."""
+        return self._redeem(claim, timeout)
+
     def _build_result(
         self,
         title: str,
@@ -581,6 +620,7 @@ class IdlixResolver:
             episode=episode,
             base_title=base_title,
             year=year,
+            claim=claim,
         )
 
     # ------------------------------------------------------------------

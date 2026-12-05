@@ -76,16 +76,19 @@ class TestAuthCache(unittest.TestCase):
         self.assertEqual(cache["identifier"], "me@example.com")
         self.assertEqual(cache["cookies"][0]["domain"], ".idlixku.com")
 
-        # A second session restores the cookie and checks /auth/me only.
+        # A second session restores the cookie and renews the access token
+        # instead of logging in again (a login would burn a device slot).
         fresh = Mock()
         fresh.cookies = Mock()
+        fresh.post.return_value = Mock(status_code=200)
         fresh.get.return_value = Mock(
             status_code=200, json=lambda: {"user": user}
         )
         ok2, got2, _ = auth.login_cached(fresh, "me@example.com", "pw")
         self.assertTrue(ok2)
         fresh.cookies.set.assert_called_once()
-        fresh.post.assert_not_called()
+        self.assertIn("/auth/refresh", fresh.post.call_args[0][0])
+        self.assertNotIn("/auth/login", fresh.post.call_args[0][0])
 
     def test_device_limit_returns_api_error(self):
         scraper = Mock()
