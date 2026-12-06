@@ -1,3 +1,5 @@
+<div align="center">
+
 # idlixdownloader2
 
 <picture>
@@ -19,6 +21,8 @@
 A fast, browser-free downloader for [IDLIX](https://z3.idlixku.com). Browse the homepage or search, pick seasons and episodes with the keyboard, choose quality and subtitles, and get a ready-to-play MKV.
 
 No URL hunting, no page rendering, and no browser process.
+
+</div>
 
 ## Features
 
