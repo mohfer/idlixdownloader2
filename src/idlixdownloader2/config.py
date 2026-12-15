@@ -42,3 +42,18 @@ def init() -> None:
 def get(key: str, default: str = "") -> str:
     """Read a config value (after ``init``), empty-safe."""
     return os.environ.get(key) or default
+
+
+def host() -> str:
+    """Resolve ``$IDLIXDOWNLOADER_BASE_URL`` (bare host or full URL).
+
+    Resolver reads this at import time, so ``.env`` must be loaded before the
+    resolver module is imported (``__init__.py`` calls ``init()`` first).
+    """
+    init()
+    from urllib.parse import urlparse
+
+    raw = os.environ.get("IDLIXDOWNLOADER_BASE_URL") or ""
+    if "://" in raw:
+        return urlparse(raw).netloc
+    return raw

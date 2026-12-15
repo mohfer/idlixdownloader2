@@ -85,7 +85,7 @@ REDEEM = {
 class TestUrlParsing(unittest.TestCase):
     def test_movie_url(self):
         parsed = IdlixResolver.parse_page_url(
-            "https://z3.idlixku.com/movie/toy-story-5-2026"
+            "https://z4.idlixku.com/movie/toy-story-5-2026"
         )
         self.assertEqual(parsed["kind"], "movie")
         self.assertEqual(parsed["slug"], "toy-story-5-2026")
@@ -94,14 +94,14 @@ class TestUrlParsing(unittest.TestCase):
 
     def test_watch_movie_url(self):
         parsed = IdlixResolver.parse_page_url(
-            "https://z3.idlixku.com/watch/movie/toy-story-5-2026?play=1"
+            "https://z4.idlixku.com/watch/movie/toy-story-5-2026?play=1"
         )
         self.assertEqual(parsed["kind"], "movie")
         self.assertEqual(parsed["slug"], "toy-story-5-2026")
 
     def test_series_url_with_episode(self):
         parsed = IdlixResolver.parse_page_url(
-            "https://z3.idlixku.com/series/oh-my-guard-2026/season/2/episode/3"
+            "https://z4.idlixku.com/series/oh-my-guard-2026/season/2/episode/3"
         )
         self.assertEqual(parsed["kind"], "series")
         self.assertEqual(parsed["slug"], "oh-my-guard-2026")
@@ -110,14 +110,14 @@ class TestUrlParsing(unittest.TestCase):
 
     def test_series_query_episode(self):
         parsed = IdlixResolver.parse_page_url(
-            "https://z3.idlixku.com/series/oh-my-guard-2026?season=1&episode=4"
+            "https://z4.idlixku.com/series/oh-my-guard-2026?season=1&episode=4"
         )
         self.assertEqual(parsed["season"], 1)
         self.assertEqual(parsed["episode"], 4)
 
     def test_unsupported_url(self):
         with self.assertRaises(ResolveError):
-            IdlixResolver.parse_page_url("https://z3.idlixku.com/search?q=test")
+            IdlixResolver.parse_page_url("https://z4.idlixku.com/search?q=test")
 
 
 class TestClaimRenewal(unittest.TestCase):
@@ -127,7 +127,7 @@ class TestClaimRenewal(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "POST",
-            "https://z3.idlixku.com/api/watch/session/refresh-claim",
+            "https://z4.idlixku.com/api/watch/session/refresh-claim",
             make_response(200, {**CLAIM, "claim": "claim-token-2"}),
         )
         resolver = IdlixResolver(scraper=scraper)
@@ -146,7 +146,7 @@ class TestClaimRenewal(unittest.TestCase):
     def test_redeem_public_wrapper(self):
         scraper = FakeScraper()
         scraper.add(
-            "POST", "https://z3.idlixku.com/api/watch/session/redeem",
+            "POST", "https://z4.idlixku.com/api/watch/session/redeem",
             make_response(200, REDEEM),
         )
         resolver = IdlixResolver(scraper=scraper)
@@ -159,7 +159,7 @@ class TestMovieResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            f"https://z3.idlixku.com/api/movies/toy-story-5-2026",
+            f"https://z4.idlixku.com/api/movies/toy-story-5-2026",
             make_response(
                 200,
                 {
@@ -171,7 +171,7 @@ class TestMovieResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            f"https://z3.idlixku.com/api/watch/play-info/movie/{MOVIE_ID}",
+            f"https://z4.idlixku.com/api/watch/play-info/movie/{MOVIE_ID}",
             make_response(
                 200,
                 {
@@ -184,7 +184,7 @@ class TestMovieResolution(unittest.TestCase):
         )
         scraper.add(
             "POST",
-            "https://z3.idlixku.com/api/watch/session/claim",
+            "https://z4.idlixku.com/api/watch/session/claim",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -195,7 +195,7 @@ class TestMovieResolution(unittest.TestCase):
 
         slept = []
         resolver = IdlixResolver(scraper=scraper, sleep=slept.append)
-        result = resolver.resolve("https://z3.idlixku.com/movie/toy-story-5-2026")
+        result = resolver.resolve("https://z4.idlixku.com/movie/toy-story-5-2026")
 
         self.assertEqual(result.title, "Toy Story 5")
         self.assertEqual(result.config_url, REDEEM["url"])
@@ -235,7 +235,7 @@ class TestMovieResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/toy-story-5-2026",
+            "https://z4.idlixku.com/api/movies/toy-story-5-2026",
             make_response(
                 200,
                 {"id": MOVIE_ID, "title": "Toy Story 5", "hasVideo": True},
@@ -243,36 +243,36 @@ class TestMovieResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            f"https://z3.idlixku.com/api/watch/play-info/movie/{MOVIE_ID}",
+            f"https://z4.idlixku.com/api/watch/play-info/movie/{MOVIE_ID}",
             make_response(200, relative_claim),
         )
         scraper.add(
             "POST",
-            "https://z3.idlixku.com/api/watch/session/redeem",
+            "https://z4.idlixku.com/api/watch/session/redeem",
             make_response(200, REDEEM),
         )
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
-        result = resolver.resolve("https://z3.idlixku.com/movie/toy-story-5-2026")
+        result = resolver.resolve("https://z4.idlixku.com/movie/toy-story-5-2026")
 
         self.assertEqual(result.config_url, REDEEM["url"])
         redeem_url = scraper.post_calls[0][0]
         self.assertEqual(
-            redeem_url, "https://z3.idlixku.com/api/watch/session/redeem"
+            redeem_url, "https://z4.idlixku.com/api/watch/session/redeem"
         )
 
     def test_direct_pentos_skips_claim(self):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/direct",
+            "https://z4.idlixku.com/api/movies/direct",
             make_response(
                 200, {"id": "direct-id", "title": "Direct", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/direct-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/direct-id",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -282,7 +282,7 @@ class TestMovieResolution(unittest.TestCase):
         )
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
-        result = resolver.resolve("https://z3.idlixku.com/movie/direct")
+        result = resolver.resolve("https://z4.idlixku.com/movie/direct")
 
         self.assertEqual(result.config_url, REDEEM["url"])
         self.assertEqual(len(scraper.post_calls), 1)
@@ -292,14 +292,14 @@ class TestMovieResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/pending",
+            "https://z4.idlixku.com/api/movies/pending",
             make_response(
                 200, {"id": "pending-id", "title": "Pending", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/pending-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/pending-id",
             make_response(
                 200,
                 {
@@ -312,7 +312,7 @@ class TestMovieResolution(unittest.TestCase):
         )
         scraper.add(
             "POST",
-            "https://z3.idlixku.com/api/watch/session/claim",
+            "https://z4.idlixku.com/api/watch/session/claim",
             make_response(
                 200,
                 {
@@ -332,7 +332,7 @@ class TestMovieResolution(unittest.TestCase):
 
         slept = []
         resolver = IdlixResolver(scraper=scraper, sleep=slept.append)
-        result = resolver.resolve("https://z3.idlixku.com/movie/pending")
+        result = resolver.resolve("https://z4.idlixku.com/movie/pending")
 
         self.assertEqual(result.config_url, REDEEM["url"])
         self.assertEqual(len(scraper.post_calls), 3)  # claim, claim, redeem
@@ -342,14 +342,14 @@ class TestMovieResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/guarded",
+            "https://z4.idlixku.com/api/movies/guarded",
             make_response(
                 200, {"id": "guarded-id", "title": "Guarded", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/guarded-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/guarded-id",
             make_response(
                 200,
                 {
@@ -364,20 +364,20 @@ class TestMovieResolution(unittest.TestCase):
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
         with self.assertRaises(TurnstileRequired):
-            resolver.resolve("https://z3.idlixku.com/movie/guarded")
+            resolver.resolve("https://z4.idlixku.com/movie/guarded")
 
     def test_turnstile_solved_and_token_sent(self):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/guarded",
+            "https://z4.idlixku.com/api/movies/guarded",
             make_response(
                 200, {"id": "guarded-id", "title": "Guarded", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/guarded-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/guarded-id",
             make_response(
                 200,
                 {
@@ -394,7 +394,7 @@ class TestMovieResolution(unittest.TestCase):
         )
         scraper.add(
             "POST",
-            "https://z3.idlixku.com/api/watch/session/claim",
+            "https://z4.idlixku.com/api/watch/session/claim",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -412,7 +412,7 @@ class TestMovieResolution(unittest.TestCase):
         resolver = IdlixResolver(
             scraper=scraper, sleep=lambda _: None, solve_turnstile=solver
         )
-        result = resolver.resolve("https://z3.idlixku.com/movie/guarded")
+        result = resolver.resolve("https://z4.idlixku.com/movie/guarded")
 
         self.assertEqual(result.config_url, REDEEM["url"])
         self.assertEqual(
@@ -427,14 +427,14 @@ class TestMovieResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/guarded",
+            "https://z4.idlixku.com/api/movies/guarded",
             make_response(
                 200, {"id": "guarded-id", "title": "Guarded", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/guarded-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/guarded-id",
             make_response(
                 200,
                 {
@@ -451,13 +451,13 @@ class TestMovieResolution(unittest.TestCase):
             scraper=scraper, sleep=lambda _: None, solve_turnstile=lambda _: None
         )
         with self.assertRaises(TurnstileRequired):
-            resolver.resolve("https://z3.idlixku.com/movie/guarded")
+            resolver.resolve("https://z4.idlixku.com/movie/guarded")
 
     def test_no_video_raises(self):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/empty",
+            "https://z4.idlixku.com/api/movies/empty",
             make_response(
                 200, {"id": "empty-id", "title": "Empty", "hasVideo": False}
             ),
@@ -465,20 +465,20 @@ class TestMovieResolution(unittest.TestCase):
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
         with self.assertRaises(ContentNotFound):
-            resolver.resolve("https://z3.idlixku.com/movie/empty")
+            resolver.resolve("https://z4.idlixku.com/movie/empty")
 
     def test_redeem_failure(self):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/movies/broken",
+            "https://z4.idlixku.com/api/movies/broken",
             make_response(
                 200, {"id": "broken-id", "title": "Broken", "hasVideo": True}
             ),
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/movie/broken-id",
+            "https://z4.idlixku.com/api/watch/play-info/movie/broken-id",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -489,7 +489,7 @@ class TestMovieResolution(unittest.TestCase):
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
         with self.assertRaises(ResolveError):
-            resolver.resolve("https://z3.idlixku.com/movie/broken")
+            resolver.resolve("https://z4.idlixku.com/movie/broken")
 
 
 class TestGateWait(unittest.TestCase):
@@ -525,7 +525,7 @@ class TestSeriesResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/series/test-series",
+            "https://z4.idlixku.com/api/series/test-series",
             make_response(
                 200,
                 {
@@ -537,7 +537,7 @@ class TestSeriesResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/series/test-series/season/1/episode/2",
+            "https://z4.idlixku.com/api/series/test-series/season/1/episode/2",
             make_response(
                 200,
                 {
@@ -551,7 +551,7 @@ class TestSeriesResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/episode/episode-id",
+            "https://z4.idlixku.com/api/watch/play-info/episode/episode-id",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -562,7 +562,7 @@ class TestSeriesResolution(unittest.TestCase):
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
         result = resolver.resolve(
-            "https://z3.idlixku.com/series/test-series/season/1/episode/2"
+            "https://z4.idlixku.com/series/test-series/season/1/episode/2"
         )
 
         self.assertEqual(result.title, "Test Series S01E02 - Pilot")
@@ -576,7 +576,7 @@ class TestSeriesResolution(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/series/test-series",
+            "https://z4.idlixku.com/api/series/test-series",
             make_response(
                 200,
                 {
@@ -588,7 +588,7 @@ class TestSeriesResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/series/test-series/season/3/episode/1",
+            "https://z4.idlixku.com/api/series/test-series/season/3/episode/1",
             make_response(
                 200,
                 {"episode": {"id": "episode-id", "name": "One", "hasVideo": True}},
@@ -596,7 +596,7 @@ class TestSeriesResolution(unittest.TestCase):
         )
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/watch/play-info/episode/episode-id",
+            "https://z4.idlixku.com/api/watch/play-info/episode/episode-id",
             make_response(200, CLAIM),
         )
         scraper.add(
@@ -606,7 +606,7 @@ class TestSeriesResolution(unittest.TestCase):
         )
 
         resolver = IdlixResolver(scraper=scraper, sleep=lambda _: None)
-        result = resolver.resolve("https://z3.idlixku.com/series/test-series")
+        result = resolver.resolve("https://z4.idlixku.com/series/test-series")
 
         self.assertEqual(result.season, 3)
         self.assertEqual(result.episode, 1)
@@ -632,7 +632,7 @@ class TestDownloaderIntegration(unittest.TestCase):
         )
 
         result = self.downloader.resolve_via_api(
-            "https://z3.idlixku.com/movie/toy-story-5-2026"
+            "https://z4.idlixku.com/movie/toy-story-5-2026"
         )
 
         self.assertTrue(result)
@@ -646,7 +646,7 @@ class TestDownloaderIntegration(unittest.TestCase):
         self.downloader.resolver.resolve.side_effect = TurnstileRequired("blocked")
 
         result = self.downloader.resolve_via_api(
-            "https://z3.idlixku.com/movie/toy-story-5-2026"
+            "https://z4.idlixku.com/movie/toy-story-5-2026"
         )
 
         self.assertFalse(result)
@@ -671,7 +671,7 @@ class TestSearch(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/search",
+            "https://z4.idlixku.com/api/search",
             make_response(payload={
                 "results": [
                     {
@@ -749,7 +749,7 @@ class TestHomepage(unittest.TestCase):
         scraper = FakeScraper()
         scraper.add(
             "GET",
-            "https://z3.idlixku.com/api/homepage",
+            "https://z4.idlixku.com/api/homepage",
             make_response(payload=HOMEPAGE_PAYLOAD),
         )
         resolver = IdlixResolver(scraper=scraper)

@@ -280,7 +280,7 @@ class TestVideoInfo(unittest.TestCase):
         mock_response.text = '<div data-postid="12345">Content</div><meta itemprop="name" content="Test Movie">'
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
-            result = self.downloader.get_video_info('https://z3.idlixku.com/movie/test')
+            result = self.downloader.get_video_info('https://z4.idlixku.com/movie/test')
             self.assertTrue(result)
             self.assertEqual(self.downloader.video_name, 'Test Movie')
 
@@ -291,7 +291,7 @@ class TestVideoInfo(unittest.TestCase):
         mock_response.text = '<html><body>No meta tag</body></html>'
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
-            result = self.downloader.get_video_info('https://z3.idlixku.com/movie/toy-story-5')
+            result = self.downloader.get_video_info('https://z4.idlixku.com/movie/toy-story-5')
             self.assertTrue(result)
             self.assertEqual(self.downloader.video_name, 'toy-story-5')
 
@@ -302,7 +302,7 @@ class TestVideoInfo(unittest.TestCase):
 
         with patch.object(self.downloader.scraper, 'get', return_value=mock_response):
             with self.assertRaises(Exception) as context:
-                self.downloader.get_video_info('https://z3.idlixku.com/movie/test')
+                self.downloader.get_video_info('https://z4.idlixku.com/movie/test')
             self.assertIn('Failed to fetch page', str(context.exception))
 
 
@@ -747,7 +747,7 @@ class TestSeriesSelection(unittest.TestCase):
         self.downloader = MajorPlayDownloader()
         self.ui = FakeUI()
         self.downloader.ui = self.ui
-        self.url = "https://z3.idlixku.com/series/the-pitt-2025"
+        self.url = "https://z4.idlixku.com/series/the-pitt-2025"
         self.seasons = [
             {'seasonNumber': 1, 'episodeCount': 2, 'isPublished': True},
             {'seasonNumber': 2, 'episodeCount': 2, 'isPublished': True},
@@ -856,7 +856,7 @@ class TestSeriesSelection(unittest.TestCase):
         )
 
     def test_movie_url_is_unchanged(self):
-        url = "https://z3.idlixku.com/movie/toy-story-5-2026"
+        url = "https://z4.idlixku.com/movie/toy-story-5-2026"
         self.assertEqual(
             self.downloader.prepare_series_targets(url),
             [(url, None, None)],
@@ -909,7 +909,7 @@ class TestTuiFallback(unittest.TestCase):
         self.assertIsNone(run_app.call_args[0][0])
 
     def test_cli_passes_url_to_tui(self):
-        url = 'https://z3.idlixku.com/movie/x'
+        url = 'https://z4.idlixku.com/movie/x'
         with patch('idlixdownloader2.tui.is_interactive', return_value=True), \
                 patch(
                     'idlixdownloader2.tui.run_app', return_value=0
@@ -925,7 +925,7 @@ class TestTuiPageUrl(unittest.TestCase):
             tui.DownloaderApp._page_url(
                 {"slug": "the-pitt-2025", "contentType": "tv_series"}
             ),
-            "https://z3.idlixku.com/series/the-pitt-2025",
+            "https://z4.idlixku.com/series/the-pitt-2025",
         )
 
     def test_movie_result(self):
@@ -933,7 +933,7 @@ class TestTuiPageUrl(unittest.TestCase):
             tui.DownloaderApp._page_url(
                 {"slug": "toy-story-5-2026", "contentType": "movie"}
             ),
-            "https://z3.idlixku.com/movie/toy-story-5-2026",
+            "https://z4.idlixku.com/movie/toy-story-5-2026",
         )
 
     def test_missing_slug(self):
@@ -1387,49 +1387,42 @@ class TestHomeNavigation(unittest.IsolatedAsyncioTestCase):
 
     async def test_focus_shows_accent_highlight(self):
         """→ must move the focused highlight into the title list."""
+        import html
         import re
 
-        def primary_rects(svg, color):
+        def highlighted_rows(svg):
+            # Textual 8 exports styles as `terminal-…-rN { fill: …; font-weight: bold }`
+            # classes (no filled rects); bold marks the highlighted row.
+            rules = {
+                m.group(1): m.group(2)
+                for m in re.finditer(r"\.(terminal-[\w-]+)\s*\{([^}]*)\}", svg)
+            }
             return [
-                float(x)
-                for fill, x in re.findall(
-                    r'<rect fill="(#[0-9a-fA-F]{6})" x="([\d.]+)"', svg
+                html.unescape(m.group(2)).replace("\xa0", " ").strip()
+                for m in re.finditer(
+                    r'class="(terminal-[^"]+)"[^>]*>([^<]+)<', svg
                 )
-                if fill.lower() == color
+                if "font-weight: bold" in rules.get(m.group(1), "")
+                and "matrix" not in m.group(1)
+                and "title" not in m.group(1)
             ]
 
         app = self._App()
         async with app.run_test(size=(100, 30)) as pilot:
-            home = await self._open_home(pilot)
-            primary = app.current_theme.primary.lower()
+            await self._open_home(pilot)
 
-            before_svg = app.export_screenshot()
-            before_x = primary_rects(before_svg, primary)
+            # While the sections list is focused the highlight is in it.
+            self.assertTrue(
+                any(r.startswith("Featured") for r in highlighted_rows(app.export_screenshot()))
+            )
 
             await pilot.press("right")
             await pilot.pause()
-            after_svg = app.export_screenshot()
-            after_x = primary_rects(after_svg, primary)
 
-            # Convert the items panel's left edge from cells to SVG pixels.
-            svg_width = float(
-                re.search(r'viewBox="0 0 ([\d.]+)', after_svg).group(1)
-            )
-            px_per_cell = svg_width / app.size.width
-            items_left = (
-                home.query_one("#items-box").region.x * px_per_cell
-            )
-
-            # While the sections list is focused the highlight is in it;
-            # after → the highlight must be inside the title list.
-            self.assertTrue(before_x)
+            # After → the highlight must be inside the title list.
             self.assertTrue(
-                max(before_x) < items_left,
-                f"sections highlight should be left of the title list: {before_x}",
-            )
-            self.assertTrue(
-                after_x and min(after_x) >= items_left,
-                f"title list should show the focused highlight: {after_x}",
+                any(r.startswith("Demo One") for r in highlighted_rows(app.export_screenshot())),
+                "title list should show the focused highlight",
             )
 
 

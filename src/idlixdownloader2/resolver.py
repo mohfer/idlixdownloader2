@@ -17,7 +17,6 @@ anonymous case; without one, :class:`TurnstileRequired` is raised.
 
 from __future__ import annotations
 
-import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -27,11 +26,12 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 # The IDLIX domain rotates periodically (z -> z2 -> z3 ...). It is centralized
 # here so a rotation is a one-line change. For an emergency override without
-# editing code, set IDLIXDOWNLOADER_BASE_URL (full URL or bare host).
-_DEFAULT_IDLIX_HOST = "z3.idlixku.com"
-IDLIX_HOST = os.environ.get("IDLIXDOWNLOADER_BASE_URL") or _DEFAULT_IDLIX_HOST
-if "://" in IDLIX_HOST:
-    IDLIX_HOST = urlparse(IDLIX_HOST).netloc or _DEFAULT_IDLIX_HOST
+# editing code, set IDLIXDOWNLOADER_BASE_URL (full URL or bare host); the
+# package ``__init__`` runs ``config.init()`` first so ``.env`` is honoured.
+from .config import host as _env_host  # noqa: E402
+
+_DEFAULT_IDLIX_HOST = "z4.idlixku.com"
+IDLIX_HOST = _env_host() or _DEFAULT_IDLIX_HOST
 
 API_BASE = f"https://{IDLIX_HOST}/api"
 ORIGIN = f"https://{IDLIX_HOST}"
