@@ -106,7 +106,7 @@ Then:
 2. Press `Enter` to open the highlighted title. Press `s` at any time to search instead.
 3. For a series, `Space` selects a whole season, `Enter` opens its episode list (or confirms a selected season), and `a` toggles select-all/clear-all. Pending whole-season picks survive drilling into another season.
 4. Pick quality and subtitle in the modal menus.
-5. Watch the per-stage progress and structured logs; the final MKV is written to `output/`.
+5. Watch the per-stage progress and structured logs; the final MKV is written to the output directories (see [Output layout](#output-layout)).
 
 All prompts stay inside the TUI. There is no switch back to plain terminal output during an interactive session.
 
@@ -157,9 +157,14 @@ uv run idlixdownloader2 "https://z4.idlixku.com/movie/..." "https://e2e.majorpla
 ### Output layout
 
 ```text
-output/Toy Story 5 (2026)/Toy Story 5 (2026).mkv
+output/Toy Story 5 (2026).mkv
 output/Berlin (2023)/Season 01/Berlin - s01e01.mkv
 ```
+
+Movies are written flat (no per-title folder). Override the roots with
+`IDLIXDOWNLOADER_MOVIE_DIR` / `IDLIXDOWNLOADER_SERIES_DIR` (see
+`.env.example`), e.g. `/opt/data/Movie` and `/opt/data/TV Series`; relative
+paths resolve against the working directory.
 
 The release year comes from the API detail or the slug's `-YYYY` suffix and is omitted when unknown.
 
@@ -227,10 +232,10 @@ The JWT token from the master playlist is appended to variant and segment URLs. 
 
 | Layout | State file | Segments |
 | --- | --- | --- |
-| Movie | `output/<Title> (<year>)/download_state.json` | `output/<Title> (<year>)/segments/` |
+| Movie | `<movie_dir>/.state/<Title> (<year>).json` | `<movie_dir>/.segments/<Title> (<year>)/` |
 | Episode | `output/<Title> (<year>)/Season <SS>/.state/s<S>e<E>.json` | `.../Season <SS>/.segments/s<S>e<E>/` |
 
-State stores the label, quality tier, resolution, bandwidth, subtitle info, and a timestamp. Both are removed after a successful download; a failed or cancelled run keeps them for resuming. State from the older flat layout is still detected and its quality/subtitle preferences are reused.
+State stores the label, quality tier, resolution, bandwidth, subtitle info, and a timestamp. Both are removed after a successful download; a failed or cancelled run keeps them for resuming. State from older layouts (movie per-title folders, the original flat layout) is still detected and its quality/subtitle preferences are reused.
 
 ## Project structure
 

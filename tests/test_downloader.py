@@ -400,17 +400,37 @@ class TestOutputPaths(unittest.TestCase):
         self.downloader = MajorPlayDownloader()
 
     def test_movie_with_year(self):
-        paths = MajorPlayDownloader.output_paths("Toy Story 5", 2026)
-        self.assertEqual(paths['output'], "output/Toy Story 5 (2026)/Toy Story 5 (2026).mkv")
-        self.assertEqual(paths['segments_dir'], "output/Toy Story 5 (2026)/segments")
-        self.assertEqual(paths['state_file'], "output/Toy Story 5 (2026)/download_state.json")
+        with patch.dict(os.environ, {}, clear=True):
+            paths = MajorPlayDownloader.output_paths("Toy Story 5", 2026)
+        self.assertEqual(paths['output'], "output/Toy Story 5 (2026).mkv")
+        self.assertEqual(paths['segments_dir'], "output/.segments/Toy Story 5 (2026)")
+        self.assertEqual(paths['state_file'], "output/.state/Toy Story 5 (2026).json")
 
     def test_movie_without_year(self):
-        paths = MajorPlayDownloader.output_paths("Old Movie", None)
-        self.assertEqual(paths['output'], "output/Old Movie/Old Movie.mkv")
+        with patch.dict(os.environ, {}, clear=True):
+            paths = MajorPlayDownloader.output_paths("Old Movie", None)
+        self.assertEqual(paths['output'], "output/Old Movie.mkv")
+
+    def test_custom_output_dirs_from_env(self):
+        env = {
+            'IDLIXDOWNLOADER_MOVIE_DIR': '/opt/data/Movie',
+            'IDLIXDOWNLOADER_SERIES_DIR': '/opt/data/TV Series',
+        }
+        with patch.dict(os.environ, env):
+            movie = MajorPlayDownloader.output_paths("Dune", 2021)
+            series = MajorPlayDownloader.output_paths("Berlin", 2023, 1, 1)
+        self.assertEqual(movie['output'], "/opt/data/Movie/Dune (2021).mkv")
+        self.assertEqual(
+            movie['state_file'], "/opt/data/Movie/.state/Dune (2021).json"
+        )
+        self.assertEqual(
+            series['output'],
+            "/opt/data/TV Series/Berlin (2023)/Season 01/Berlin - s01e01.mkv",
+        )
 
     def test_series_episode_layout(self):
-        paths = MajorPlayDownloader.output_paths("Berlin", 2023, 1, 1)
+        with patch.dict(os.environ, {}, clear=True):
+            paths = MajorPlayDownloader.output_paths("Berlin", 2023, 1, 1)
         self.assertEqual(
             paths['output'],
             "output/Berlin (2023)/Season 01/Berlin - s01e01.mkv",
@@ -425,7 +445,8 @@ class TestOutputPaths(unittest.TestCase):
         )
 
     def test_unsafe_characters_sanitized(self):
-        paths = MajorPlayDownloader.output_paths('Re: Zero/Part 1?', None, 2, 10)
+        with patch.dict(os.environ, {}, clear=True):
+            paths = MajorPlayDownloader.output_paths('Re: Zero/Part 1?', None, 2, 10)
         self.assertIn('Re- Zero-Part 1-', paths['output'])
         self.assertEqual(
             paths['output'],
@@ -1499,10 +1520,18 @@ class TestCleanupAfterSuccess(unittest.TestCase):
             self.assertTrue(os.path.isdir(f"{season_dir}/.state"))
             self.assertTrue(os.path.isdir(f"{season_dir}/.segments"))
 
-    def test_movie_cleanup_keeps_title_folder_and_output(self):
-        with tempfile.TemporaryDirectory() as tmpdir, self._chdir(tmpdir):
+    def test_movie_cleanup_keeps_output_only(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self._chdir(tmpdir),
+            patch.dict(os.environ, {}, clear=True),
+        ):
             paths = MajorPlayDownloader.output_paths("Toy Story 5", 2026)
+            self.assertEqual(
+                paths['output'], "output/Toy Story 5 (2026).mkv"
+            )
             os.makedirs(paths['segments_dir'], exist_ok=True)
+            os.makedirs(os.path.dirname(paths['state_file']), exist_ok=True)
             with open(paths['state_file'], 'w') as f:
                 f.write('{}')
             with open(paths['output'], 'w') as f:
@@ -1512,7 +1541,6 @@ class TestCleanupAfterSuccess(unittest.TestCase):
 
             self.assertFalse(os.path.exists(paths['state_file']))
             self.assertFalse(os.path.exists(paths['segments_dir']))
-            self.assertTrue(os.path.isdir(paths['folder']))
             self.assertTrue(os.path.exists(paths['output']))
 
 

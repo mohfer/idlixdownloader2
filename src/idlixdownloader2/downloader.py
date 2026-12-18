@@ -236,18 +236,34 @@ class MajorPlayDownloader:
     # Output layout
     # ------------------------------------------------------------------
     @staticmethod
+    def output_root(is_series):
+        """Base dir for this kind of download (``output`` by default).
+
+        ``IDLIXDOWNLOADER_SERIES_DIR`` / ``IDLIXDOWNLOADER_MOVIE_DIR`` take
+        over (e.g. ``/opt/data/TV Series``, ``/opt/data/Movie``); real env
+        vars win over ``.env`` and ``~`` expands.
+        """
+        config.init()
+        key = (
+            "IDLIXDOWNLOADER_SERIES_DIR" if is_series
+            else "IDLIXDOWNLOADER_MOVIE_DIR"
+        )
+        return os.path.expanduser(config.get(key, "output")).rstrip("/\\")
+
+    @staticmethod
     def output_paths(title, year, season=None, episode=None):
         """Compute the output layout for one download.
 
-        Movies  -> ``output/<Title> (<year>)/<Title> (<year>).mkv``
-        Series  -> ``output/<Title> (<year>)/Season <SS>/<Title> - s<S>e<E>.mkv``
+        Movies  -> ``<movie_dir>/<Title> (<year>).mkv`` (flat, no folder;
+        resume state/segments sit in sibling ``.state/``/``.segments/``)
+        Series  -> ``<series_dir>/<Title> (<year>)/Season <SS>/<Title> - s<S>e<E>.mkv``
         Without a known year the parenthesised part is omitted.
         """
         safe = MajorPlayDownloader.sanitize_filename(title or 'video')
         folder_name = f"{safe} ({year})" if year else safe
-        folder = f"output/{folder_name}"
         if season is not None and episode is not None:
             tag = f"s{season:02d}e{episode:02d}"
+            folder = f"{MajorPlayDownloader.output_root(True)}/{folder_name}"
             season_dir = f"{folder}/Season {season:02d}"
             return {
                 'folder': folder,
@@ -257,13 +273,13 @@ class MajorPlayDownloader:
                 'state_file': f"{season_dir}/.state/{tag}.json",
                 'display': f"{safe} - {tag}",
             }
-        output_name = f"{safe} ({year}).mkv" if year else f"{safe}.mkv"
+        movie_dir = MajorPlayDownloader.output_root(False)
         return {
-            'folder': folder,
+            'folder': movie_dir,
             'season_dir': None,
-            'output': f"{folder}/{output_name}",
-            'segments_dir': f"{folder}/segments",
-            'state_file': f"{folder}/download_state.json",
+            'output': f"{movie_dir}/{folder_name}.mkv",
+            'segments_dir': f"{movie_dir}/.segments/{folder_name}",
+            'state_file': f"{movie_dir}/.state/{folder_name}.json",
             'display': safe,
         }
 
@@ -293,13 +309,25 @@ class MajorPlayDownloader:
                     except (OSError, ValueError):
                         return None
             return None
-        state_file = f"output/{safe}/download_state.json"
-        if os.path.exists(state_file):
-            try:
-                with open(state_file, 'r', encoding='utf-8') as f:
-                    return safe, json.load(f)
-            except (OSError, ValueError):
-                return None
+        # Pre-flat movies: Output lived under ``output/<Title> (<year>)/``
+        # (and the oldest flat layout under ``output/<Title>/``).  The year
+        # is unknown here, so probe both.
+        for name in (safe,):
+            candidates = [name]
+            if os.path.isdir('output'):
+                prefix = f"{safe} ("
+                candidates += [
+                    entry for entry in sorted(os.listdir('output'))
+                    if entry.startswith(prefix)
+                ]
+            for candidate in candidates:
+                state_file = f"output/{candidate}/download_state.json"
+                if os.path.exists(state_file):
+                    try:
+                        with open(state_file, 'r', encoding='utf-8') as f:
+                            return candidate, json.load(f)
+                    except (OSError, ValueError):
+                        return None
         return None
 
     def cleanup_completed(self, paths):
